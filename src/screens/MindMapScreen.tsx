@@ -44,7 +44,13 @@ import {
   MindMapGroupBy,
   MindMapNode,
 } from '../utils/mindMapLayout';
-import { NOTE_TYPE_LABELS, NOTEBOOK_COLORS } from '../constants/theme';
+import {
+  getContrastForeground,
+  mixHexColors,
+  NOTE_TYPE_LABELS,
+  NOTEBOOK_COLORS,
+  pickNextNotebookColor,
+} from '../constants/theme';
 
 interface MindMapScreenProps {
   onNoteClick: (noteId: number) => void;
@@ -112,6 +118,33 @@ function renderNoteTypeIcon(type?: NoteType, className = 'h-3.5 w-3.5') {
   }
 }
 
+function buildFolderSilhouettePath(width: number, height: number): string {
+  const pad = 1.5;
+  const r = 9;
+  const tabH = 8;
+  const bodyTop = pad + tabH;
+  const right = width - pad;
+  const bottom = height - pad;
+  const tabFlatEnd = Math.min(Math.max(width * 0.27, 44), 72);
+
+  return [
+    `M ${pad} ${bottom - r}`,
+    `L ${pad} ${pad + r}`,
+    `Q ${pad} ${pad} ${pad + r} ${pad}`,
+    `L ${tabFlatEnd - 3} ${pad}`,
+    `Q ${tabFlatEnd + 1} ${pad} ${tabFlatEnd + 3.5} ${pad + 2.4}`,
+    `L ${tabFlatEnd + 7.5} ${bodyTop - 2.4}`,
+    `Q ${tabFlatEnd + 10} ${bodyTop} ${tabFlatEnd + 14} ${bodyTop}`,
+    `L ${right - r} ${bodyTop}`,
+    `Q ${right} ${bodyTop} ${right} ${bodyTop + r}`,
+    `L ${right} ${bottom - r}`,
+    `Q ${right} ${bottom} ${right - r} ${bottom}`,
+    `L ${pad + r} ${bottom}`,
+    `Q ${pad} ${bottom} ${pad} ${bottom - r}`,
+    'Z',
+  ].join(' ');
+}
+
 export function MindMapScreen({
   onNoteClick,
   onOpenDrawer,
@@ -168,7 +201,9 @@ export function MindMapScreen({
   // Quick Add Notebook (Branch) modal state
   const [quickBranchModalOpen, setQuickBranchModalOpen] = useState(false);
   const [quickBranchName, setQuickBranchName] = useState('');
-  const [quickBranchColor, setQuickBranchColor] = useState<string>(NOTEBOOK_COLORS[0]);
+  const [quickBranchColor, setQuickBranchColor] = useState<string>(() =>
+    pickNextNotebookColor(allNotebooks.map((n) => n.colorHex))
+  );
 
   // Quick Sub-item input inside Inspector
   const [subItemInput, setSubItemInput] = useState('');
@@ -905,6 +940,7 @@ export function MindMapScreen({
       type: quickNoteType,
       notebookId: nb ? nb.id : null,
       notebookName: nb ? nb.name : 'Uncategorized',
+      colorHex: nb ? nb.colorHex : '#FFFFFF',
       tagsCsv: quickNoteTags,
       checklistJson:
         quickNoteType === 'CHECKLIST'
@@ -1160,6 +1196,9 @@ export function MindMapScreen({
             type="button"
             onClick={() => {
               setQuickBranchName('');
+              setQuickBranchColor(
+                pickNextNotebookColor(allNotebooks.map((n) => n.colorHex))
+              );
               setQuickBranchModalOpen(true);
             }}
             className="flex items-center gap-1.5 rounded-lg border border-[#E0D7F4] dark:border-[#362F4A] px-2.5 py-1.5 text-xs font-semibold text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835] whitespace-nowrap"
@@ -1287,20 +1326,35 @@ export function MindMapScreen({
                     ? from.x + from.width / 2
                     : from.x - from.width / 2;
                   const endX = goingRight ? to.x - to.width / 2 : to.x + to.width / 2;
-                  const startY = from.y;
-                  const endY = to.y;
+                  const startY =
+                    from.kind === 'GROUP' && groupBy === 'NOTEBOOK' ? from.y + 4 : from.y;
+                  const endY =
+                    to.kind === 'GROUP' && groupBy === 'NOTEBOOK' ? to.y + 4 : to.y;
                   const dx = (endX - startX) * 0.52;
                   const path = `M ${startX} ${startY} C ${startX + dx} ${startY}, ${endX - dx} ${endY}, ${endX} ${endY}`;
 
+                  const glowColor = edge.color || '#7C4DFF';
+                  const coreColor = mixHexColors(glowColor, '#FFFFFF', 0.2);
+
                   return (
-                    <path
-                      key={edge.id}
-                      d={path}
-                      fill="none"
-                      stroke={edge.color}
-                      strokeWidth={isHighlighted ? 2.6 : 1.6}
-                      opacity={isRemovingEdge ? 0 : isHighlighted ? 0.9 : 0.24}
-                    />
+                    <g key={edge.id}>
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke={glowColor}
+                        strokeWidth={isHighlighted ? 6.5 : 4}
+                        strokeLinecap="round"
+                        opacity={isRemovingEdge ? 0 : isHighlighted ? 0.28 : 0.08}
+                      />
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke={coreColor}
+                        strokeWidth={isHighlighted ? 2.6 : 1.6}
+                        strokeLinecap="round"
+                        opacity={isRemovingEdge ? 0 : isHighlighted ? 0.96 : 0.28}
+                      />
+                    </g>
                   );
                 })}
 
@@ -1343,6 +1397,7 @@ export function MindMapScreen({
 
                 const isRoot = node.kind === 'ROOT';
                 const isGroup = node.kind === 'GROUP';
+                const isFolderNode = isGroup && groupBy === 'NOTEBOOK';
                 const isNote = node.kind === 'NOTE';
                 const isSubitem = node.kind === 'SUBITEM';
 
@@ -1353,6 +1408,59 @@ export function MindMapScreen({
                   : isDraggingThis
                   ? ' scale(1.03)'
                   : '';
+
+                const baseColor = node.color || '#7C4DFF';
+                const topHighlight = mixHexColors(
+                  baseColor,
+                  '#FFFFFF',
+                  isFolderNode ? 0.14 : 0.22
+                );
+                const bottomShade = mixHexColors(
+                  baseColor,
+                  '#000000',
+                  isFolderNode ? 0.1 : 0.16
+                );
+                const borderRim = mixHexColors(
+                  baseColor,
+                  '#FFFFFF',
+                  isFolderNode ? 0.36 : 0.34
+                );
+                const pillForeground = isRoot
+                  ? useDarkCanvas
+                    ? '#F8FAFC'
+                    : '#1C1833'
+                  : getContrastForeground(baseColor);
+                const isWhiteText = pillForeground === '#FFFFFF';
+                const recessedBtnBg = isFolderNode
+                  ? mixHexColors(baseColor, '#000000', 0.16)
+                  : `linear-gradient(180deg, ${mixHexColors(
+                      baseColor,
+                      '#000000',
+                      0.22
+                    )} 0%, ${mixHexColors(baseColor, '#FFFFFF', 0.1)} 100%)`;
+
+                const tactileInsetShadow =
+                  'inset 0 2px 3px rgba(255, 255, 255, 0.42), inset 0 -3px 6px rgba(0, 0, 0, 0.22)';
+
+                const nodeBackground = isRoot
+                  ? useDarkCanvas
+                    ? 'linear-gradient(180deg, #1E293B 0%, #131C2E 60%, #0D1422 100%)'
+                    : 'linear-gradient(180deg, #FFFFFF 0%, #F4F1FC 100%)'
+                  : `linear-gradient(180deg, ${topHighlight} 0%, ${baseColor} 48%, ${bottomShade} 100%)`;
+
+                const folderGradId = `folder-grad-${node.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                const folderStrokeColor = isSelected
+                  ? useDarkCanvas
+                    ? '#FFFFFF'
+                    : '#1C1833'
+                  : borderRim;
+                const folderDropShadow = isDraggingThis
+                  ? `drop-shadow(0 12px 24px rgba(0, 0, 0, 0.45)) drop-shadow(0 0 18px ${baseColor}70)`
+                  : isSelected
+                  ? `drop-shadow(0 8px 18px rgba(0, 0, 0, 0.38)) drop-shadow(0 0 16px ${baseColor}78)`
+                  : useDarkCanvas
+                  ? `drop-shadow(0 5px 12px rgba(0, 0, 0, 0.34)) drop-shadow(0 0 12px ${baseColor}48)`
+                  : `drop-shadow(0 5px 12px ${baseColor}36)`;
 
                 return (
                   <div
@@ -1378,45 +1486,76 @@ export function MindMapScreen({
                       zIndex: isDraggingThis ? 30 : isSelected ? 20 : 1,
                       width: `${node.width}px`,
                       height: `${node.height}px`,
-                      borderColor: isConnectSource
+                      borderColor: isFolderNode
+                        ? 'transparent'
+                        : isConnectSource
                         ? '#38BDF8'
-                        : isSelected
-                        ? '#FFFFFF'
                         : isRoot
                         ? '#BFDBFE'
-                        : node.color,
-                      backgroundColor: isRoot
-                        ? useDarkCanvas
-                          ? '#131C2E'
-                          : '#FFFFFF'
-                        : useDarkCanvas
-                        ? '#151C2B'
-                        : '#FFFFFF',
-                      boxShadow: isDraggingThis
-                        ? `0 10px 28px rgba(0, 0, 0, 0.38), 0 0 0 2px ${node.color}`
+                        : borderRim,
+                      background: isFolderNode ? 'transparent' : nodeBackground,
+                      color: pillForeground,
+                      boxShadow: isFolderNode
+                        ? 'none'
+                        : isDraggingThis
+                        ? `0 14px 32px rgba(0, 0, 0, 0.45), 0 0 26px ${baseColor}77, ${tactileInsetShadow}`
                         : isConnectSource
-                        ? '0 0 0 3px #38BDF8, 0 0 18px rgba(56, 189, 248, 0.45)'
+                        ? `0 0 0 3px #38BDF8, 0 0 22px rgba(56, 189, 248, 0.5), ${tactileInsetShadow}`
                         : isRoot
-                        ? `0 0 20px ${useDarkCanvas ? 'rgba(147, 197, 253, 0.25)' : 'rgba(124, 77, 255, 0.2)'}`
+                        ? `0 0 22px ${
+                            useDarkCanvas
+                              ? 'rgba(147, 197, 253, 0.28)'
+                              : 'rgba(124, 77, 255, 0.22)'
+                          }`
                         : isSelected
-                        ? `0 0 0 2px ${node.color}, 0 0 14px ${node.color}44`
+                        ? `0 0 0 2.5px ${
+                            useDarkCanvas ? '#FFFFFF' : '#1C1833'
+                          }, 0 8px 22px rgba(0, 0, 0, 0.36), 0 0 24px ${baseColor}80, ${tactileInsetShadow}`
                         : useDarkCanvas
-                        ? `0 2px 10px rgba(0, 0, 0, 0.28)`
-                        : '0 2px 8px rgba(28, 24, 51, 0.08)',
+                        ? `0 6px 16px rgba(0, 0, 0, 0.36), 0 0 18px ${baseColor}48, ${tactileInsetShadow}`
+                        : `0 6px 16px ${baseColor}38, 0 2px 6px rgba(28, 24, 51, 0.14), ${tactileInsetShadow}`,
+                      filter: isFolderNode ? folderDropShadow : undefined,
                       opacity: isRemovingThis ? 0 : isDimmed ? 0.28 : 1,
                     }}
-                    className={`group pointer-events-auto touch-none absolute flex items-center justify-center ${
+                    className={`group pointer-events-auto touch-none absolute flex items-center ${
                       isConnectMode
                         ? 'cursor-crosshair'
-                        : isNavigateMode
-                        ? 'cursor-grab active:cursor-grabbing'
                         : 'cursor-grab active:cursor-grabbing'
                     } ${
                       isRoot
-                        ? 'rounded-full border-2 text-center font-display text-xs font-bold tracking-wider'
-                        : 'rounded-full border-[1.5px] px-3 justify-between gap-1.5'
+                        ? 'rounded-full border-2 justify-center text-center font-display text-xs font-bold tracking-wider'
+                        : isFolderNode
+                        ? 'overflow-visible px-3.5 pt-[8px] justify-between gap-2'
+                        : isGroup
+                        ? 'rounded-full border px-3.5 justify-between gap-2'
+                        : 'rounded-full border px-3 justify-between gap-1.5'
                     }`}
                   >
+                    {isFolderNode && (
+                      <svg
+                        width={node.width}
+                        height={node.height}
+                        viewBox={`0 0 ${node.width} ${node.height}`}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 overflow-visible"
+                      >
+                        <defs>
+                          <linearGradient id={folderGradId} x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor={topHighlight} />
+                            <stop offset="52%" stopColor={baseColor} />
+                            <stop offset="100%" stopColor={bottomShade} />
+                          </linearGradient>
+                        </defs>
+                        <path
+                          d={buildFolderSilhouettePath(node.width, node.height)}
+                          fill={`url(#${folderGradId})`}
+                          stroke={folderStrokeColor}
+                          strokeWidth={isSelected ? 2.4 : 1.75}
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+
                     {isRoot ? (
                       <div className="flex flex-col items-center justify-center px-2">
                         <span
@@ -1429,19 +1568,27 @@ export function MindMapScreen({
                       </div>
                     ) : (
                       <>
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
-                          <span className="shrink-0" style={{ color: node.color }}>
+                        <div className="relative z-10 flex items-center gap-2 min-w-0 flex-1">
+                          <span
+                            className="shrink-0"
+                            style={{
+                              color: pillForeground,
+                              filter: isWhiteText
+                                ? 'drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.32))'
+                                : undefined,
+                            }}
+                          >
                             {isGroup ? (
                               groupBy === 'NOTEBOOK' ? (
-                                <Folder className="h-4 w-4" />
+                                <Folder className="h-[18px] w-[18px] stroke-[2.2]" />
                               ) : (
-                                <TagIcon className="h-4 w-4" />
+                                <TagIcon className="h-4 w-4 stroke-[2.2]" />
                               )
                             ) : isNote ? (
-                              renderNoteTypeIcon(node.noteType, 'h-3.5 w-3.5')
+                              renderNoteTypeIcon(node.noteType, 'h-4 w-4 stroke-[2.1]')
                             ) : isSubitem ? (
                               node.isChecked === true ? (
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                                <CheckCircle2 className="h-3.5 w-3.5" />
                               ) : node.isChecked === false ? (
                                 <Square className="h-3.5 w-3.5" />
                               ) : (
@@ -1450,27 +1597,35 @@ export function MindMapScreen({
                             ) : null}
                           </span>
                           <span
-                            className={`truncate font-medium ${
+                            style={{
+                              color: pillForeground,
+                              textShadow: isWhiteText
+                                ? '0 1px 2px rgba(0, 0, 0, 0.28)'
+                                : undefined,
+                            }}
+                            className={`truncate ${
                               isGroup
-                                ? 'text-xs font-bold tracking-wide uppercase'
+                                ? 'text-[13px] font-bold tracking-wide uppercase'
                                 : isNote
-                                ? 'text-xs'
-                                : 'text-[11px]'
-                            } ${
-                              isSubitem && node.isChecked
-                                ? 'line-through opacity-60'
-                                : useDarkCanvas
-                                ? 'text-[#F1F5F9]'
-                                : 'text-[#1C1833]'
-                            }`}
+                                ? 'text-xs font-semibold'
+                                : 'text-[11px] font-medium'
+                            } ${isSubitem && node.isChecked ? 'line-through opacity-70' : ''}`}
                           >
                             {node.label}
                           </span>
                         </div>
 
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="relative z-10 flex items-center gap-1.5 shrink-0">
                           {isNote && node.isPinned && (
-                            <Pin className="h-3 w-3 text-[#FF9800]" />
+                            <Pin
+                              className="h-3.5 w-3.5 fill-current"
+                              style={{
+                                color: pillForeground,
+                                filter: isWhiteText
+                                  ? 'drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.3))'
+                                  : undefined,
+                              }}
+                            />
                           )}
                           {isGroup && groupBy === 'NOTEBOOK' && (
                             <button
@@ -1481,13 +1636,16 @@ export function MindMapScreen({
                                 openQuickAddNoteModal(node.notebookId ?? null, null);
                               }}
                               title={`Add note to ${node.label}`}
-                              className={`flex h-5 w-5 items-center justify-center rounded-full border transition-opacity opacity-70 group-hover:opacity-100 ${
-                                useDarkCanvas
-                                  ? 'border-white/20 bg-white/10 text-white hover:bg-white/20'
-                                  : 'border-black/15 bg-black/5 text-[#1C1833] hover:bg-black/15'
-                              }`}
+                              style={{
+                                background: recessedBtnBg,
+                                color: pillForeground,
+                                boxShadow: isFolderNode
+                                  ? 'inset 0 1.5px 3px rgba(0, 0, 0, 0.2)'
+                                  : 'inset 0 2px 4px rgba(0, 0, 0, 0.32), inset 0 -1px 2px rgba(255, 255, 255, 0.24), 0 1px 0 rgba(255, 255, 255, 0.16)',
+                              }}
+                              className="flex h-6 w-6 items-center justify-center rounded-full transition-transform hover:scale-105 active:scale-95"
                             >
-                              <Plus className="h-3 w-3" />
+                              <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
                             </button>
                           )}
                           {node.hasChildren && (
@@ -1499,16 +1657,21 @@ export function MindMapScreen({
                                 toggleCollapseNode(node.id);
                               }}
                               title={isCollapsed ? 'Expand branch' : 'Collapse branch'}
-                              className={`flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
-                                useDarkCanvas
-                                  ? 'border-white/20 bg-white/5 text-white/80 hover:bg-white/15'
-                                  : 'border-black/15 bg-black/5 text-[#4A4458] hover:bg-black/10'
+                              style={{
+                                background: recessedBtnBg,
+                                color: pillForeground,
+                                boxShadow: isFolderNode
+                                  ? 'inset 0 1.5px 3px rgba(0, 0, 0, 0.2)'
+                                  : 'inset 0 2px 4px rgba(0, 0, 0, 0.32), inset 0 -1px 2px rgba(255, 255, 255, 0.24), 0 1px 0 rgba(255, 255, 255, 0.16)',
+                              }}
+                              className={`flex items-center justify-center rounded-full transition-transform hover:scale-105 active:scale-95 ${
+                                isGroup ? 'h-6 w-6' : 'h-5 w-5'
                               }`}
                             >
                               {isCollapsed ? (
-                                <ChevronRight className="h-3 w-3" />
+                                <ChevronRight className="h-3.5 w-3.5 stroke-[2.5]" />
                               ) : (
-                                <ChevronDown className="h-3 w-3" />
+                                <ChevronDown className="h-3.5 w-3.5 stroke-[2.5]" />
                               )}
                             </button>
                           )}
@@ -1551,6 +1714,9 @@ export function MindMapScreen({
                   type="button"
                   onClick={() => {
                     setQuickBranchName('');
+                    setQuickBranchColor(
+                      pickNextNotebookColor(allNotebooks.map((n) => n.colorHex))
+                    );
                     setQuickBranchModalOpen(true);
                   }}
                   className={`flex items-center gap-2 rounded-xl border px-5 py-2.5 text-sm font-semibold transition-colors ${
@@ -1707,6 +1873,13 @@ export function MindMapScreen({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-xs opacity-75 mb-1">
+                    {selectedNode.kind !== 'ROOT' && (
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: selectedNode.color }}
+                        aria-hidden="true"
+                      />
+                    )}
                     <span>
                       {selectedNode.kind === 'ROOT'
                         ? 'Workspace Hub'
@@ -1909,6 +2082,9 @@ export function MindMapScreen({
                     type="button"
                     onClick={() => {
                       setQuickBranchName('');
+                      setQuickBranchColor(
+                        pickNextNotebookColor(allNotebooks.map((n) => n.colorHex))
+                      );
                       setQuickBranchModalOpen(true);
                     }}
                     className={`flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${

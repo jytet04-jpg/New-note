@@ -14,7 +14,12 @@ import {
 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { DeleteNotebookAction, Notebook } from '../types/models';
-import { NOTEBOOK_COLORS } from '../constants/theme';
+import {
+  NOTEBOOK_COLORS,
+  pickNextNotebookColor,
+  resolveAccentForText,
+  resolveNoteCardSurface,
+} from '../constants/theme';
 
 interface ManageNotebooksScreenProps {
   onBack: () => void;
@@ -24,6 +29,7 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
   const {
     allNotebooks,
     rawNotes,
+    isDarkTheme,
     createNotebook,
     renameNotebook,
     moveNotebookUp,
@@ -54,7 +60,9 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
 
   // Create state
   const [createName, setCreateName] = useState('');
-  const [createColor, setCreateColor] = useState<string>(NOTEBOOK_COLORS[0]);
+  const [createColor, setCreateColor] = useState<string>(() =>
+    pickNextNotebookColor(allNotebooks.map((nb) => nb.colorHex))
+  );
 
   // Edit state
   const [editName, setEditName] = useState('');
@@ -277,7 +285,12 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
               )}
               <button
                 type="button"
-                onClick={() => setShowCreateDialog(true)}
+                onClick={() => {
+                  setCreateColor(
+                    pickNextNotebookColor(allNotebooks.map((nb) => nb.colorHex))
+                  );
+                  setShowCreateDialog(true);
+                }}
                 className="flex items-center gap-1.5 rounded-xl bg-[#673AB7] hover:bg-[#5E35B1] px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0"
               >
                 <Plus className="h-4 w-4" />
@@ -332,7 +345,11 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
                         handleToggleSelect(nb.id);
                       }
                     }}
-                    className={`flex items-center gap-3 rounded-2xl border bg-white dark:bg-[#18132B] p-3.5 transition-all select-none ${
+                    style={{
+                      backgroundColor: resolveNoteCardSurface(nb.colorHex, isDarkTheme),
+                      ...(isSelected ? {} : { borderColor: `${nb.colorHex}66` }),
+                    }}
+                    className={`flex items-center gap-3 rounded-2xl border p-3.5 transition-all select-none ${
                       isSelectionMode ? 'cursor-pointer' : ''
                     } ${
                       isSelected
@@ -371,7 +388,10 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
 
                     <div
                       className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-                      style={{ backgroundColor: `${nb.colorHex}26`, color: nb.colorHex }}
+                      style={{
+                        backgroundColor: `${nb.colorHex}26`,
+                        color: resolveAccentForText(nb.colorHex, isDarkTheme),
+                      }}
                     >
                       <Folder className="h-5 w-5" />
                     </div>
@@ -460,15 +480,17 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
             <div className="text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-2">
               Theme Color
             </div>
-            <div className="flex gap-2.5 mb-5">
-              {NOTEBOOK_COLORS.slice(0, 5).map((hex) => (
+            <div className="flex flex-wrap gap-2.5 mb-5">
+              {NOTEBOOK_COLORS.map((hex) => (
                 <button
                   key={hex}
                   type="button"
                   onClick={() => setCreateColor(hex)}
                   style={{ backgroundColor: hex }}
-                  className={`h-8 w-8 rounded-full ${
-                    createColor === hex ? 'ring-2 ring-offset-2 ring-[#7C4DFF]' : ''
+                  className={`h-8 w-8 rounded-full transition-transform ${
+                    createColor.toUpperCase() === hex.toUpperCase()
+                      ? 'ring-2 ring-offset-2 ring-[#7C4DFF] scale-110'
+                      : ''
                   }`}
                 />
               ))}
@@ -520,15 +542,17 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
             <div className="text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-2">
               Theme Color
             </div>
-            <div className="flex gap-2.5 mb-5">
-              {NOTEBOOK_COLORS.slice(0, 5).map((hex) => (
+            <div className="flex flex-wrap gap-2.5 mb-5">
+              {NOTEBOOK_COLORS.map((hex) => (
                 <button
                   key={hex}
                   type="button"
                   onClick={() => setEditColor(hex)}
                   style={{ backgroundColor: hex }}
-                  className={`h-8 w-8 rounded-full ${
-                    editColor === hex ? 'ring-2 ring-offset-2 ring-[#7C4DFF]' : ''
+                  className={`h-8 w-8 rounded-full transition-transform ${
+                    editColor.toUpperCase() === hex.toUpperCase()
+                      ? 'ring-2 ring-offset-2 ring-[#7C4DFF] scale-110'
+                      : ''
                   }`}
                 />
               ))}

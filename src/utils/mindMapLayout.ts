@@ -312,11 +312,11 @@ export function buildMindMapGraph(params: {
         label: nb.name,
         subtitle: `${nbNotes.length} notes`,
         color: branchColor,
-        width: measureNodeWidth(nb.name, 168, 420, {
+        width: measureNodeWidth(nb.name, 174, 420, {
           uppercaseBold: true,
-          extraRightWidth: 56,
+          extraRightWidth: 58,
         }),
-        height: 44,
+        height: 50,
         level: 1,
         notebookId: nb.id,
         children: noteRawChildren,
@@ -331,11 +331,11 @@ export function buildMindMapGraph(params: {
         label: 'Personal & Uncategorized',
         subtitle: `${uncategorized.length} notes`,
         color: branchColor,
-        width: measureNodeWidth('Personal & Uncategorized', 180, 420, {
+        width: measureNodeWidth('Personal & Uncategorized', 184, 420, {
           uppercaseBold: true,
-          extraRightWidth: 56,
+          extraRightWidth: 58,
         }),
-        height: 44,
+        height: 50,
         level: 1,
         notebookId: null,
         children: uncategorized.map((note) => {
@@ -345,12 +345,16 @@ export function buildMindMapGraph(params: {
             .split(',')
             .map((t) => t.trim())
             .filter(Boolean);
+          const noteColor =
+            note.colorHex && note.colorHex.toUpperCase() !== '#FFFFFF'
+              ? note.colorHex
+              : branchColor;
           return {
             id: `note_${note.id}`,
             kind: 'NOTE',
             label: noteLabel,
             subtitle: 'Uncategorized',
-            color: branchColor,
+            color: noteColor,
             width: measureNodeWidth(noteLabel, 160, 340, {
               extraRightWidth: subItems.length > 0 ? 30 : 12,
             }),
@@ -365,7 +369,7 @@ export function buildMindMapGraph(params: {
               id: `sub_${note.id}_${sIdx}`,
               kind: 'SUBITEM',
               label: sub.label,
-              color: branchColor,
+              color: noteColor,
               width: measureNodeWidth(sub.label, 128, 220),
               height: 34,
               level: 3,
@@ -378,7 +382,12 @@ export function buildMindMapGraph(params: {
       });
     }
   } else {
-    // Group by Tag
+    // Group by Tag (notes keep their parent folder color when assigned to a notebook)
+    const notebookColorById = new Map<number, string>();
+    notebooks.forEach((nb) => {
+      if (nb.colorHex) notebookColorById.set(nb.id, nb.colorHex);
+    });
+
     const tagGroups = new Map<string, { color: string; notes: Note[] }>();
     tags.forEach((t, idx) => {
       tagGroups.set(t.name.toLowerCase(), {
@@ -426,12 +435,17 @@ export function buildMindMapGraph(params: {
         children: entry.notes.map((note) => {
           const subItems = extractNoteSubItems(note);
           const noteLabel = note.title.trim() || 'Untitled Note';
+          const noteColor =
+            (note.notebookId !== null && notebookColorById.get(note.notebookId)) ||
+            (note.colorHex && note.colorHex.toUpperCase() !== '#FFFFFF'
+              ? note.colorHex
+              : entry.color);
           return {
             id: `note_${note.id}`,
             kind: 'NOTE',
             label: noteLabel,
             subtitle: note.notebookName,
-            color: entry.color,
+            color: noteColor,
             width: measureNodeWidth(noteLabel, 160, 340, {
               extraRightWidth: subItems.length > 0 ? 30 : 12,
             }),
@@ -449,7 +463,7 @@ export function buildMindMapGraph(params: {
               id: `sub_${note.id}_${sIdx}`,
               kind: 'SUBITEM',
               label: sub.label,
-              color: entry.color,
+              color: noteColor,
               width: measureNodeWidth(sub.label, 140, 300),
               height: 34,
               level: 3,
@@ -478,12 +492,17 @@ export function buildMindMapGraph(params: {
         children: untagged.map((note) => {
           const noteLabel = note.title.trim() || 'Untitled Note';
           const subItems = extractNoteSubItems(note);
+          const noteColor =
+            (note.notebookId !== null && notebookColorById.get(note.notebookId)) ||
+            (note.colorHex && note.colorHex.toUpperCase() !== '#FFFFFF'
+              ? note.colorHex
+              : '#64748B');
           return {
             id: `note_${note.id}`,
             kind: 'NOTE',
             label: noteLabel,
             subtitle: note.notebookName,
-            color: '#64748B',
+            color: noteColor,
             width: measureNodeWidth(noteLabel, 160, 340, {
               extraRightWidth: subItems.length > 0 ? 30 : 12,
             }),
@@ -497,7 +516,7 @@ export function buildMindMapGraph(params: {
               id: `sub_${note.id}_${sIdx}`,
               kind: 'SUBITEM',
               label: sub.label,
-              color: '#64748B',
+              color: noteColor,
               width: measureNodeWidth(sub.label, 128, 220),
               height: 34,
               level: 3,

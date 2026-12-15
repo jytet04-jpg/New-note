@@ -178,7 +178,15 @@ export function deleteNotebooksBatchWithActionInState(
     !deleteSet.has(targetNotebookId)
       ? targetNotebookId
       : null;
-  const safeTargetName = safeTargetId !== null ? targetNotebookName : 'Uncategorized';
+  const targetNotebook =
+    safeTargetId !== null
+      ? state.notebooks.find((nb) => nb.id === safeTargetId)
+      : undefined;
+  const safeTargetName = targetNotebook
+    ? targetNotebook.name
+    : safeTargetId !== null
+    ? targetNotebookName
+    : 'Uncategorized';
   const now = Date.now();
 
   const updatedNotes = state.notes.map((note) => {
@@ -188,12 +196,18 @@ export function deleteNotebooksBatchWithActionInState(
         ...note,
         notebookId: safeTargetId,
         notebookName: safeTargetName,
+        colorHex: targetNotebook ? targetNotebook.colorHex : note.colorHex,
       };
     }
     if (action === 'MOVE_TO_TRASH') {
       return { ...note, isInTrash: true, isPinned: false, trashedTimestamp: now };
     }
-    return { ...note, notebookId: null, notebookName: 'Uncategorized' };
+    return {
+      ...note,
+      notebookId: null,
+      notebookName: 'Uncategorized',
+      colorHex: '#FFFFFF',
+    };
   });
 
   return {

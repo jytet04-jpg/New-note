@@ -50,6 +50,7 @@ import {
   stopLanServer,
   updateLanPassword,
 } from '../services/lanShareService';
+import { pickNextNotebookColor } from '../constants/theme';
 
 interface NotesContextValue {
   settings: AppSettings;
@@ -93,7 +94,7 @@ interface NotesContextValue {
   archiveNote: (noteId: number) => void;
   unarchiveNote: (noteId: number) => void;
   setNotePrivacy: (noteId: number, isPrivate: boolean) => void;
-  createNotebook: (name: string, colorHex: string) => number;
+  createNotebook: (name: string, colorHex?: string) => number;
   renameNotebook: (notebook: Notebook, newName: string, newColorHex: string) => void;
   moveNotebookUp: (notebook: Notebook) => void;
   moveNotebookDown: (notebook: Notebook) => void;
@@ -149,8 +150,24 @@ const NotesContext = createContext<NotesContextValue | null>(null);
 
 export function NotesProvider({ children }: { children: React.ReactNode }) {
   const [db, setDb] = useState<DatabaseState>(() => {
-    const loaded = loadDatabaseState();
-    return purgeOldTrashFromState(loaded, 30);
+    const loaded = purgeOldTrashFromState(loadDatabaseState(), 30);
+    if (loaded.notebooks.length === 0 || loaded.notes.length === 0) {
+      return loaded;
+    }
+    const nbById = new Map<number, Notebook>();
+    loaded.notebooks.forEach((nb) => nbById.set(nb.id, nb));
+    let changed = false;
+    const syncedNotes = loaded.notes.map((n) => {
+      if (n.notebookId !== null) {
+        const nb = nbById.get(n.notebookId);
+        if (nb && nb.colorHex && n.colorHex !== nb.colorHex) {
+          changed = true;
+          return { ...n, colorHex: nb.colorHex, notebookName: nb.name };
+        }
+      }
+      return n;
+    });
+    return changed ? { ...loaded, notes: syncedNotes } : loaded;
   });
   const nextIdRef = useRef<number>(db.nextId);
   useEffect(() => {
@@ -421,15 +438,19 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       if (isCreating) {
         const newId = Math.max(allocatedId, prev.nextId);
         nextIdRef.current = Math.max(nextIdRef.current, newId + 1);
+        const targetNb =
+          noteInput.notebookId !== null && noteInput.notebookId !== undefined
+            ? prev.notebooks.find((nb) => nb.id === noteInput.notebookId)
+            : undefined;
         finalNote = {
           id: newId,
           title: noteInput.title ?? '',
           content: noteInput.content ?? '',
           type: noteInput.type ?? 'TEXT',
-          notebookId: noteInput.notebookId ?? null,
-          notebookName: noteInput.notebookName ?? 'Uncategorized',
+          notebookId: targetNb ? targetNb.id : (noteInput.notebookId ?? null),
+          notebookName: targetNb ? targetNb.name : (noteInput.notebookName ?? 'Uncategorized'),
           tagsCsv: noteInput.tagsCsv ?? '',
-          colorHex: noteInput.colorHex ?? '#FFFFFF',
+          colorHex: targetNb ? targetNb.colorHex : (noteInput.colorHex ?? '#FFFFFF'),
           isPinned: noteInput.isPinned ?? false,
           isFavorite: noteInput.isFavorite ?? false,
           isArchived: noteInput.isArchived ?? false,
@@ -455,10 +476,23 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       } else {
         const existing = prev.notes.find((n) => n.id === noteInput.id);
         if (!existing) return prev;
+        const nextNotebookId =
+          noteInput.notebookId !== undefined ? noteInput.notebookId : existing.notebookId;
+        const targetNb =
+          nextNotebookId !== null
+            ? prev.notebooks.find((nb) => nb.id === nextNotebookId)
+            : undefined;
         finalNote = {
           ...existing,
           ...noteInput,
           id: existing.id,
+          notebookId: targetNb ? targetNb.id : nextNotebookId,
+          notebookName: targetNb
+            ? targetNb.name
+            : noteInput.notebookName ?? existing.notebookName,
+          colorHex: targetNb
+            ? targetNb.colorHex
+            : noteInput.colorHex ?? existing.colorHex,
           updatedTimestamp: now,
         };
         nextState = {
@@ -696,15 +730,19 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   );
 
   const createNotebook = useCallback(
-    (name: string, colorHex: string): number => {
+    (name: string, colorHex?: string): number => {
       const allocatedId = nextIdRef.current++;
       setDb((prev) => {
         const createdId = Math.max(allocatedId, prev.nextId);
         nextIdRef.current = Math.max(nextIdRef.current, createdId + 1);
+        const resolvedColor =
+          colorHex && colorHex.trim()
+            ? colorHex.trim()
+            : pickNextNotebookColor(prev.notebooks.map((item) => item.colorHex));
         const nb: Notebook = {
           id: createdId,
           name: name.trim(),
-          colorHex,
+          colorHex: resolvedColor,
           iconName: 'folder',
           coverStyle: 'abstract_gradient',
           orderIndex: prev.notebooks.length,
@@ -732,7 +770,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           nb.id === notebook.id ? { ...nb, name: trimmed, colorHex: newColorHex } : nb
         ),
         notes: prev.notes.map((n) =>
-          n.notebookId === notebook.id ? { ...n, notebookName: trimmed } : n
+          n.notebookId === notebook.id
+            ? { ...n, notebookName: trimmed, colorHex: newColorHex }
+            : n
         ),
       }));
       emitToast(`Notebook updated to '${trimmed}'`);
@@ -1059,7 +1099,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const created: Notebook = {
             id: currentNextId++,
             name: cleanName,
-            colorHex: template?.colorHex || '#7C4DFF',
+            colorHex:
+              template?.colorHex ||
+              pickNextNotebookColor(updatedNotebooks.map((item) => item.colorHex)),
             iconName: template?.iconName || 'folder',
             coverStyle: template?.coverStyle || 'abstract_gradient',
             orderIndex:
@@ -1111,7 +1153,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             notebookId: nb ? nb.id : null,
             notebookName: nb ? nb.name : 'Uncategorized',
             tagsCsv: p.tagsCsv ?? 'Imported',
-            colorHex: p.colorHex ?? '#FFFFFF',
+            colorHex: nb ? nb.colorHex : p.colorHex ?? '#FFFFFF',
             isPinned: Boolean(p.isPinned),
             isFavorite: Boolean(p.isFavorite),
             isArchived: Boolean(p.isArchived),
@@ -1283,7 +1325,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             notebookId: nbId,
             notebookName: group.notebookName,
             tagsCsv: item.tagsCsv,
-            colorHex: '#FFFFFF',
+            colorHex: existingNb ? existingNb.colorHex : group.notebookColor,
             isPinned: false,
             isFavorite: false,
             isArchived: false,
@@ -1403,6 +1445,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                   ...n,
                   notebookId: nextNotebookId,
                   notebookName: nextNotebookName,
+                  colorHex: nb ? nb.colorHex : '#FFFFFF',
                   updatedTimestamp: Date.now(),
                 }
               : n

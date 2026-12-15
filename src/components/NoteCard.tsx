@@ -22,6 +22,7 @@ import { ChecklistItem, Note, TimeDisplayMode } from '../types/models';
 import {
   NOTE_COLORS_LIGHT,
   NOTE_TYPE_LABELS,
+  resolveAccentForText,
   resolveNoteCardSurface,
 } from '../constants/theme';
 import { useNotes } from '../context/NotesContext';
@@ -71,7 +72,7 @@ export function NoteCard({
   onViewHistory,
   onToggleArchive,
 }: NoteCardProps) {
-  const { isDarkTheme, settings } = useNotes();
+  const { isDarkTheme, settings, allNotebooks } = useNotes();
   const [showMenu, setShowMenu] = useState(false);
   const [showColorPicker, setShowColorPicker] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -100,9 +101,19 @@ export function NoteCard({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [showMenu]);
 
+  const linkedNotebook = useMemo(
+    () =>
+      note.notebookId !== null
+        ? allNotebooks.find((nb) => nb.id === note.notebookId)
+        : undefined,
+    [allNotebooks, note.notebookId]
+  );
+
+  const effectiveColorHex = linkedNotebook ? linkedNotebook.colorHex : note.colorHex;
+
   const cardBg = useMemo(
-    () => resolveNoteCardSurface(note.colorHex, isDarkTheme),
-    [note.colorHex, isDarkTheme]
+    () => resolveNoteCardSurface(effectiveColorHex, isDarkTheme),
+    [effectiveColorHex, isDarkTheme]
   );
 
   const checklistStats = useMemo(() => {
@@ -155,6 +166,9 @@ export function NoteCard({
       : note.content || 'No content';
 
   const accent = settings.accentColorHex || '#7C4DFF';
+  const folderTextColor = linkedNotebook
+    ? resolveAccentForText(linkedNotebook.colorHex, isDarkTheme)
+    : accent;
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onLongPress || selectionMode || e.button !== 0) return;
@@ -224,7 +238,12 @@ export function NoteCard({
             handleCardClick();
           }
         }}
-        style={{ backgroundColor: cardBg }}
+        style={{
+          backgroundColor: cardBg,
+          ...(linkedNotebook && !isSelected
+            ? { borderColor: `${linkedNotebook.colorHex}66` }
+            : {}),
+        }}
         className={`group relative flex flex-col justify-between rounded-2xl border p-4 text-left transition-all duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7C4DFF] ${
           onLongPress ? 'select-none' : ''
         } ${
@@ -237,8 +256,15 @@ export function NoteCard({
         <div>
           <div className="flex items-center justify-between gap-2 mb-1.5">
             <div className="flex items-center gap-1.5 text-xs text-[#4A4458] dark:text-[#C8C0DD] truncate">
-              <span className="font-semibold" style={{ color: accent }}>
-                {note.notebookName || 'Uncategorized'}
+              {linkedNotebook && (
+                <span
+                  className="h-2 w-2 rounded-full shrink-0"
+                  style={{ backgroundColor: linkedNotebook.colorHex }}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="font-semibold truncate" style={{ color: folderTextColor }}>
+                {linkedNotebook ? linkedNotebook.name : note.notebookName || 'Uncategorized'}
               </span>
               {note.type !== 'TEXT' && (
                 <>
@@ -341,17 +367,19 @@ export function NoteCard({
                       <Pin className="h-4 w-4" />
                       <span>{note.isPinned ? 'Unpin Note' : 'Pin Note'}</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMenu(false);
-                        setShowColorPicker(true);
-                      }}
-                      className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-[#F3EEF9] dark:hover:bg-[#282046]"
-                    >
-                      <Palette className="h-4 w-4" />
-                      <span>Change Note Color</span>
-                    </button>
+                    {!linkedNotebook && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowMenu(false);
+                          setShowColorPicker(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-[#F3EEF9] dark:hover:bg-[#282046]"
+                      >
+                        <Palette className="h-4 w-4" />
+                        <span>Change Note Color</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {

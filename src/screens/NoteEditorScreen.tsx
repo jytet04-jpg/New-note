@@ -39,6 +39,7 @@ import {
   getCssFontFamily,
   NOTE_COLORS_LIGHT,
   NOTE_TYPE_LABELS,
+  resolveAccentForText,
   resolveNoteCardSurface,
 } from '../constants/theme';
 import { DrawingCanvas } from '../components/DrawingCanvas';
@@ -428,14 +429,19 @@ export function NoteEditorScreen({
         }
       }
 
+      const linkedNb =
+        existingNote.notebookId !== null
+          ? allNotebooks.find((item) => item.id === existingNote.notebookId)
+          : undefined;
+
       const initialSnapshot: EditorSnapshot = {
         title: existingNote.title,
         content: existingNote.content,
         noteType: existingNote.type,
-        notebookId: existingNote.notebookId,
-        notebookName: existingNote.notebookName || 'Uncategorized',
+        notebookId: linkedNb ? linkedNb.id : existingNote.notebookId,
+        notebookName: linkedNb ? linkedNb.name : existingNote.notebookName || 'Uncategorized',
         tagsCsv: existingNote.tagsCsv || '',
-        colorHex: existingNote.colorHex || '#FFFFFF',
+        colorHex: linkedNb ? linkedNb.colorHex : existingNote.colorHex || '#FFFFFF',
         isPinned: existingNote.isPinned,
         isFavorite: existingNote.isFavorite,
         isPrivate: existingNote.isPrivate,
@@ -486,7 +492,7 @@ export function NoteEditorScreen({
         settings.editorFontFamily,
         settings.editorFontSizeSp
       );
-      initialSnapshot.colorHex = defaultColor;
+      initialSnapshot.colorHex = nb ? nb.colorHex : defaultColor;
       initialSnapshot.notebookId = nb ? nb.id : null;
       initialSnapshot.notebookName = nb ? nb.name : 'Uncategorized';
       if (initialType === 'CHECKLIST') {
@@ -758,7 +764,16 @@ export function NoteEditorScreen({
     );
   };
 
-  const surfaceColor = resolveNoteCardSurface(colorHex, isDarkTheme);
+  const selectedNotebook = useMemo(
+    () =>
+      notebookId !== null
+        ? allNotebooks.find((item) => item.id === notebookId)
+        : undefined,
+    [allNotebooks, notebookId]
+  );
+
+  const effectiveColorHex = selectedNotebook ? selectedNotebook.colorHex : colorHex;
+  const surfaceColor = resolveNoteCardSurface(effectiveColorHex, isDarkTheme);
 
   if (showSketchCanvas) {
     return (
@@ -858,47 +873,49 @@ export function NoteEditorScreen({
             />
           </button>
 
-          <div className="sm:relative">
-            <button
-              type="button"
-              onClick={() => setShowColorMenu((v) => !v)}
-              className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
-              title="Note Color"
-            >
-              <Palette className="h-4 w-4" />
-            </button>
-            {showColorMenu && (
-              <>
-                <div
-                  className="fixed inset-0 z-20"
-                  onClick={() => setShowColorMenu(false)}
-                  aria-hidden="true"
-                />
-                <div className="absolute left-3 right-3 top-full mt-1.5 mx-auto w-fit max-w-[calc(100vw-1.5rem)] sm:left-auto sm:right-0 sm:top-10 sm:mt-0 sm:w-48 z-30 grid grid-cols-5 gap-2 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#1E1835] p-3 shadow-xl">
-                  {NOTE_COLORS_LIGHT.map((swatch) => (
-                    <button
-                      key={swatch.hex}
-                      type="button"
-                      onClick={() => {
-                        applyDraftChange(
-                          (prev) => ({ ...prev, colorHex: swatch.hex }),
-                          'immediate'
-                        );
-                        setShowColorMenu(false);
-                      }}
-                      style={{ backgroundColor: swatch.hex }}
-                      className={`h-7 w-7 rounded-full border ${
-                        colorHex.toUpperCase() === swatch.hex
-                          ? 'ring-2 ring-[#7C4DFF] border-[#7C4DFF]'
-                          : 'border-black/15'
-                      }`}
-                      title={swatch.name}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
+          {!selectedNotebook && (
+            <div className="sm:relative">
+              <button
+                type="button"
+                onClick={() => setShowColorMenu((v) => !v)}
+                className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
+                title="Note Color"
+              >
+                <Palette className="h-4 w-4" />
+              </button>
+              {showColorMenu && (
+                <>
+                  <div
+                    className="fixed inset-0 z-20"
+                    onClick={() => setShowColorMenu(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="absolute left-3 right-3 top-full mt-1.5 mx-auto w-fit max-w-[calc(100vw-1.5rem)] sm:left-auto sm:right-0 sm:top-10 sm:mt-0 sm:w-48 z-30 grid grid-cols-5 gap-2 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#1E1835] p-3 shadow-xl">
+                    {NOTE_COLORS_LIGHT.map((swatch) => (
+                      <button
+                        key={swatch.hex}
+                        type="button"
+                        onClick={() => {
+                          applyDraftChange(
+                            (prev) => ({ ...prev, colorHex: swatch.hex }),
+                            'immediate'
+                          );
+                          setShowColorMenu(false);
+                        }}
+                        style={{ backgroundColor: swatch.hex }}
+                        className={`h-7 w-7 rounded-full border ${
+                          colorHex.toUpperCase() === swatch.hex
+                            ? 'ring-2 ring-[#7C4DFF] border-[#7C4DFF]'
+                            : 'border-black/15'
+                        }`}
+                        title={swatch.name}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
           <button
             type="button"
@@ -961,8 +978,22 @@ export function NoteEditorScreen({
 
       {/* Metadata Controls Row */}
       <div className="flex flex-wrap items-center gap-2 border-b border-black/10 dark:border-white/10 px-3 sm:px-6 py-2.5 text-xs">
-        <label className="flex items-center gap-1.5 rounded-lg border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 px-2.5 py-1.5 max-w-full min-w-0">
-          <Folder className="h-3.5 w-3.5 text-[#7C4DFF] shrink-0" />
+        <label
+          style={
+            selectedNotebook
+              ? { borderColor: `${selectedNotebook.colorHex}80` }
+              : undefined
+          }
+          className="flex items-center gap-1.5 rounded-lg border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 px-2.5 py-1.5 max-w-full min-w-0"
+        >
+          <Folder
+            className="h-3.5 w-3.5 shrink-0"
+            style={{
+              color: selectedNotebook
+                ? resolveAccentForText(selectedNotebook.colorHex, isDarkTheme)
+                : '#7C4DFF',
+            }}
+          />
           <select
             value={notebookId ?? ''}
             onChange={(e) => {
@@ -973,6 +1004,7 @@ export function NoteEditorScreen({
                   ...prev,
                   notebookId: id,
                   notebookName: found ? found.name : 'Uncategorized',
+                  colorHex: found ? found.colorHex : '#FFFFFF',
                 }),
                 'immediate'
               );
