@@ -1,39 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  CheckCircle2,
   Download,
-  FileUp,
-  FolderInput,
   HardDriveUpload,
   Lock,
   Menu,
   ShieldCheck,
   Upload,
-  Wand2,
-  X,
 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { ExportModal } from '../components/ExportModal';
 import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
 import { executeExport } from '../services/exportService';
-import { buildMigrationSampleMarkdown, parseContentToNotes } from '../services/importService';
 import { Note } from '../types/models';
 
 interface ImportExportScreenProps {
   onOpenDrawer: () => void;
 }
-
-const IMPORT_SOURCES = [
-  'Evernote (.enex)',
-  'Markdown (.md)',
-  'HTML (.html)',
-  'Plain Text (.txt)',
-  'Google Keep (JSON)',
-  'OneNote Export',
-  'Pocket Bookmarks',
-  'Zoho Notebook',
-  'InkPad Backup (.json)',
-] as const;
 
 export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
   const {
@@ -45,8 +27,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     allNotebooks,
     allTags,
     settings,
-    importFiles,
-    importLocalNotes,
     restoreFullBackupJson,
     unlockPrivateSafe,
     setPrivateSafePasscode,
@@ -54,8 +34,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     emitToast,
   } = useNotes();
 
-  const [targetNotebookName, setTargetNotebookName] = useState('Imported Notes');
-  const [isImportingFiles, setIsImportingFiles] = useState(false);
   const [isCreatingBackup, setIsCreatingBackup] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [includePrivateInBackup, setIncludePrivateInBackup] = useState(true);
@@ -72,14 +50,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     [rawNotes, archivedNotes, privateNotes, isPrivateSafeUnlocked]
   );
 
-  // Import Wizard state
-  const [showWizard, setShowWizard] = useState(false);
-  const [wizardSource, setWizardSource] = useState<string>(IMPORT_SOURCES[0]);
-  const [wizardNotebook, setWizardNotebook] = useState('Migrated Notes');
-  const [wizardCount, setWizardCount] = useState(3);
-  const [wizardPreview, setWizardPreview] = useState<Partial<Note>[] | null>(null);
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
   const accent = settings.accentColorHex || '#7C4DFF';
 
@@ -97,10 +67,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
         setShowExportModal(false);
         return true;
       }
-      if (showWizard) {
-        setShowWizard(false);
-        return true;
-      }
       return false;
     });
   }, [
@@ -108,22 +74,7 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     showBackupAuthDialog,
     showCenterAuthDialog,
     showExportModal,
-    showWizard,
   ]);
-
-  const handleMultiFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    setIsImportingFiles(true);
-    try {
-      await importFiles(files, targetNotebookName.trim() || 'Imported Notes');
-    } catch {
-      emitToast('Could not parse one or more selected files');
-    } finally {
-      setIsImportingFiles(false);
-      e.target.value = '';
-    }
-  };
 
   const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -201,22 +152,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     );
   };
 
-  const handleScanPreview = () => {
-    const sampleMd = buildMigrationSampleMarkdown(wizardSource, wizardCount);
-    const parsed = parseContentToNotes(sampleMd, `Sample_${wizardSource}.md`, wizardNotebook);
-    setWizardPreview(parsed);
-  };
-
-  const handleConfirmWizardImport = () => {
-    importLocalNotes(
-      wizardSource,
-      wizardNotebook.trim() || 'Migrated Notes',
-      wizardCount
-    );
-    setShowWizard(false);
-    setWizardPreview(null);
-  };
-
   return (
     <div className="flex h-full flex-col">
       <header className="flex items-center gap-3 border-b border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] px-4 sm:px-6 py-4">
@@ -236,75 +171,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
 
       <main className="flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="mx-auto max-w-4xl space-y-5">
-          {/* Offline Local File Import Card */}
-          <section className="rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-6">
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EDE7F6] dark:bg-[#282046] text-[#7C4DFF]">
-                  <FileUp className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="font-display text-base font-bold">
-                    Offline File Import
-                  </h2>
-                  <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
-                    Import notes directly in your browser from Markdown (.md), Plain Text (.txt), HTML (.html), Evernote (.enex), or JSON files.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
-              <div>
-                <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1.5">
-                  Target Notebook Name
-                </label>
-                <div className="relative">
-                  <FolderInput className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#4A4458] dark:text-[#C8C0DD]" />
-                  <input
-                    type="text"
-                    value={targetNotebookName}
-                    onChange={(e) => setTargetNotebookName(e.target.value)}
-                    placeholder="Imported Notes"
-                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] pl-9 pr-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept=".md,.markdown,.txt,.json,.html,.htm,.enex"
-                  onChange={handleMultiFileChange}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  disabled={isImportingFiles}
-                  onClick={() => fileInputRef.current?.click()}
-                  style={{ backgroundColor: accent }}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-50"
-                >
-                  <FileUp className="h-4 w-4" />
-                  <span>{isImportingFiles ? 'Importing...' : 'Select Files'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setWizardPreview(null);
-                    setShowWizard(true);
-                  }}
-                  className="flex items-center gap-2 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] px-4 py-2.5 text-sm font-semibold text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835]"
-                >
-                  <Wand2 className="h-4 w-4 text-[#7C4DFF]" />
-                  <span>Import Wizard</span>
-                </button>
-              </div>
-            </div>
-          </section>
-
           {/* Export Notes & Archives Card */}
           <section className="rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -432,131 +298,6 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
           allNotes={exportableNotes}
           onDismiss={() => setShowExportModal(false)}
         />
-      )}
-
-      {showWizard && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => setShowWizard(false)}
-        >
-          <div
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-6 shadow-xl text-[#1C1833] dark:text-[#F0EBF9]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <Wand2 className="h-5 w-5 text-[#7C4DFF]" />
-                <h3 className="font-display text-lg font-bold">Migration Import Wizard</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowWizard(false)}
-                className="rounded-lg p-1 hover:bg-black/5 dark:hover:bg-white/10"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1.5">
-                  Source App / Format
-                </label>
-                <select
-                  value={wizardSource}
-                  onChange={(e) => {
-                    setWizardSource(e.target.value);
-                    setWizardPreview(null);
-                  }}
-                  className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
-                >
-                  {IMPORT_SOURCES.map((src) => (
-                    <option key={src} value={src}>
-                      {src}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1.5">
-                    Target Notebook
-                  </label>
-                  <input
-                    type="text"
-                    value={wizardNotebook}
-                    onChange={(e) => setWizardNotebook(e.target.value)}
-                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1.5">
-                    Sample Items to Migrate
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={15}
-                    value={wizardCount}
-                    onChange={(e) => {
-                      const val = Math.min(15, Math.max(1, Number(e.target.value) || 1));
-                      setWizardCount(val);
-                      setWizardPreview(null);
-                    }}
-                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm tabular-nums focus:border-[#7C4DFF] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleScanPreview}
-                className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] py-2 text-sm font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835]"
-              >
-                Scan & Preview Migration Batch
-              </button>
-
-              {wizardPreview && (
-                <div className="rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] p-3 space-y-2 max-h-48 overflow-y-auto">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                    <CheckCircle2 className="h-4 w-4" />
-                    <span>Ready to import {wizardPreview.length} parsed notes:</span>
-                  </div>
-                  {wizardPreview.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-lg bg-white dark:bg-[#18132B] px-3 py-2 text-xs border border-[#E0D7F4] dark:border-[#362F4A]"
-                    >
-                      <div className="font-semibold truncate">{item.title || 'Untitled'}</div>
-                      <div className="text-[#4A4458] dark:text-[#C8C0DD] truncate">
-                        {item.content}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowWizard(false)}
-                className="rounded-xl px-4 py-2 text-sm font-medium text-[#4A4458] dark:text-[#C8C0DD] hover:bg-black/5 dark:hover:bg-white/10"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmWizardImport}
-                style={{ backgroundColor: accent }}
-                className="rounded-xl px-4 py-2 text-sm font-semibold text-white"
-              >
-                Confirm Import
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       {showBackupAuthDialog && (
