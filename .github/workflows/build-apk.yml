@@ -42,15 +42,16 @@ jobs:
 
       - name: Install dependencies and build Vite web app
         run: |
-          npm ci || npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
           npm run build
 
       - name: Wrap web bundle with Capacitor Android & apply app icon
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/assets
-          if [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.json ]; then
-            npx cap init "InkPad" "com.inkpad.notes" --web-dir dist
+          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/assets@3
+          if [ ! -f capacitor.config.json ]; then
+            printf '{\n  "appId": "com.inkpad.notes",\n  "appName": "InkPad",\n  "webDir": "dist"\n}\n' > capacitor.config.json
           fi
+          rm -f capacitor.config.ts
           if [ ! -d android ]; then
             npx cap add android
           fi

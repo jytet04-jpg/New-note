@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -17,11 +17,12 @@ import {
   Paperclip,
   Pin,
   Plus,
-  Shield,
+  Redo2,
   Star,
   Tag as TagIcon,
   Terminal,
   Trash2,
+  Undo2,
   X,
 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
@@ -54,6 +55,153 @@ interface NoteEditorScreenProps {
   onExportNote: (note: Note) => void;
 }
 
+interface EditorSnapshot {
+  title: string;
+  content: string;
+  noteType: NoteType;
+  notebookId: number | null;
+  notebookName: string;
+  tagsCsv: string;
+  colorHex: string;
+  isPinned: boolean;
+  isFavorite: boolean;
+  isPrivate: boolean;
+  noteFont: string;
+  noteFontSize: number;
+  checklistItems: ChecklistItem[];
+  attachments: NoteAttachment[];
+  sketchPath: string | null;
+  smartCardMeta: SmartCardMeta;
+  tableData: TableData;
+}
+
+const MAX_UNDO_HISTORY = 100;
+
+function createEmptySnapshot(
+  defaultType: NoteType,
+  defaultFont: string,
+  defaultFontSize: number
+): EditorSnapshot {
+  return {
+    title: '',
+    content: '',
+    noteType: defaultType,
+    notebookId: null,
+    notebookName: 'Uncategorized',
+    tagsCsv: '',
+    colorHex: '#FFFFFF',
+    isPinned: false,
+    isFavorite: false,
+    isPrivate: false,
+    noteFont: defaultFont,
+    noteFontSize: defaultFontSize,
+    checklistItems: [],
+    attachments: [],
+    sketchPath: null,
+    smartCardMeta: {
+      url: '',
+      title: '',
+      description: '',
+      category: 'Bookmark',
+    },
+    tableData: {
+      rows: 2,
+      cols: 2,
+      cells: [
+        ['', ''],
+        ['', ''],
+      ],
+    },
+  };
+}
+
+function cloneSnapshot(s: EditorSnapshot): EditorSnapshot {
+  return {
+    ...s,
+    checklistItems: s.checklistItems.map((item) => ({ ...item })),
+    attachments: s.attachments.map((att) => ({ ...att })),
+    smartCardMeta: { ...s.smartCardMeta },
+    tableData: {
+      rows: s.tableData.rows,
+      cols: s.tableData.cols,
+      cells: s.tableData.cells.map((row) => [...row]),
+    },
+  };
+}
+
+function areSnapshotsEqual(a: EditorSnapshot, b: EditorSnapshot): boolean {
+  if (a === b) return true;
+  if (
+    a.title !== b.title ||
+    a.content !== b.content ||
+    a.noteType !== b.noteType ||
+    a.notebookId !== b.notebookId ||
+    a.notebookName !== b.notebookName ||
+    a.tagsCsv !== b.tagsCsv ||
+    a.colorHex !== b.colorHex ||
+    a.isPinned !== b.isPinned ||
+    a.isFavorite !== b.isFavorite ||
+    a.isPrivate !== b.isPrivate ||
+    a.noteFont !== b.noteFont ||
+    a.noteFontSize !== b.noteFontSize ||
+    a.sketchPath !== b.sketchPath
+  ) {
+    return false;
+  }
+
+  if (
+    a.smartCardMeta.url !== b.smartCardMeta.url ||
+    a.smartCardMeta.title !== b.smartCardMeta.title ||
+    a.smartCardMeta.description !== b.smartCardMeta.description ||
+    a.smartCardMeta.category !== b.smartCardMeta.category
+  ) {
+    return false;
+  }
+
+  if (a.checklistItems !== b.checklistItems) {
+    if (a.checklistItems.length !== b.checklistItems.length) return false;
+    for (let i = 0; i < a.checklistItems.length; i++) {
+      const x = a.checklistItems[i];
+      const y = b.checklistItems[i];
+      if (
+        x.id !== y.id ||
+        x.text !== y.text ||
+        x.isChecked !== y.isChecked ||
+        x.indentLevel !== y.indentLevel
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (a.attachments !== b.attachments) {
+    if (a.attachments.length !== b.attachments.length) return false;
+    for (let i = 0; i < a.attachments.length; i++) {
+      if (a.attachments[i].id !== b.attachments[i].id) return false;
+    }
+  }
+
+  if (a.tableData !== b.tableData) {
+    if (
+      a.tableData.rows !== b.tableData.rows ||
+      a.tableData.cols !== b.tableData.cols ||
+      a.tableData.cells.length !== b.tableData.cells.length
+    ) {
+      return false;
+    }
+    for (let r = 0; r < a.tableData.cells.length; r++) {
+      const rowA = a.tableData.cells[r];
+      const rowB = b.tableData.cells[r];
+      if (rowA.length !== rowB.length) return false;
+      for (let c = 0; c < rowA.length; c++) {
+        if (rowA[c] !== rowB[c]) return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 export function NoteEditorScreen({
   noteId,
   initialType = 'TEXT',
@@ -81,98 +229,245 @@ export function NoteEditorScreen({
   );
 
   const [currentNoteId, setCurrentNoteId] = useState<number>(noteId);
-  const [title, setTitle] = useState('');
-  const [content, setContent] = useState('');
-  const [noteType, setNoteType] = useState<NoteType>(initialType);
-  const [notebookId, setNotebookId] = useState<number | null>(null);
-  const [notebookName, setNotebookName] = useState('Uncategorized');
-  const [tagsCsv, setTagsCsv] = useState('');
-  const [colorHex, setColorHex] = useState('#FFFFFF');
-  const [isPinned, setIsPinned] = useState(false);
-  const [isFavorite, setIsFavorite] = useState(false);
-  const [isPrivate, setIsPrivate] = useState(false);
+  const [draft, setDraft] = useState<EditorSnapshot>(() =>
+    createEmptySnapshot(initialType, settings.editorFontFamily, settings.editorFontSizeSp)
+  );
   const [editorMode, setEditorMode] = useState<EditorMode>(settings.defaultEditorMode);
-  const [noteFont, setNoteFont] = useState(settings.editorFontFamily);
-  const [noteFontSize, setNoteFontSize] = useState(settings.editorFontSizeSp);
-  const [checklistItems, setChecklistItems] = useState<ChecklistItem[]>([]);
-  const [attachments, setAttachments] = useState<NoteAttachment[]>([]);
-  const [sketchPath, setSketchPath] = useState<string | null>(null);
-  const [smartCardMeta, setSmartCardMeta] = useState<SmartCardMeta>({
-    url: '',
-    title: '',
-    description: '',
-    category: 'Bookmark',
-  });
-  const [tableData, setTableData] = useState<TableData>({
-    rows: 2,
-    cols: 2,
-    cells: [
-      ['', ''],
-      ['', ''],
-    ],
-  });
 
   const [showSketchCanvas, setShowSketchCanvas] = useState(
     noteId === 0 && initialType === 'SKETCH'
   );
   const [showColorMenu, setShowColorMenu] = useState(false);
   const [showAuthGate, setShowAuthGate] = useState(false);
+  const [historyCounts, setHistoryCounts] = useState({ past: 0, future: 0 });
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const contentTextareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const draftRef = useRef<EditorSnapshot>(draft);
+  const historyRef = useRef<{
+    past: EditorSnapshot[];
+    present: EditorSnapshot;
+    future: EditorSnapshot[];
+  }>({
+    past: [],
+    present: cloneSnapshot(draft),
+    future: [],
+  });
+  const pendingBurstBaseRef = useRef<EditorSnapshot | null>(null);
+  const textCommitTimerRef = useRef<number | null>(null);
+  const hydratedKeyRef = useRef<string | null>(null);
+
+  const syncHistoryCounts = useCallback(() => {
+    setHistoryCounts({
+      past:
+        historyRef.current.past.length + (pendingBurstBaseRef.current ? 1 : 0),
+      future: historyRef.current.future.length,
+    });
+  }, []);
+
+  const flushPendingBurst = useCallback(() => {
+    if (textCommitTimerRef.current !== null) {
+      window.clearTimeout(textCommitTimerRef.current);
+      textCommitTimerRef.current = null;
+    }
+    const base = pendingBurstBaseRef.current;
+    if (base) {
+      pendingBurstBaseRef.current = null;
+      if (!areSnapshotsEqual(base, draftRef.current)) {
+        historyRef.current.past.push(base);
+        if (historyRef.current.past.length > MAX_UNDO_HISTORY) {
+          historyRef.current.past.shift();
+        }
+        historyRef.current.present = cloneSnapshot(draftRef.current);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (textCommitTimerRef.current !== null) {
+        window.clearTimeout(textCommitTimerRef.current);
+      }
+    };
+  }, []);
+
+  const applyDraftChange = useCallback(
+    (
+      updater: (prev: EditorSnapshot) => EditorSnapshot,
+      mode: 'immediate' | 'coalesce' = 'immediate'
+    ) => {
+      const current = draftRef.current;
+      const next = updater(current);
+      if (areSnapshotsEqual(current, next)) return;
+
+      if (mode === 'immediate') {
+        flushPendingBurst();
+        historyRef.current.past.push(cloneSnapshot(current));
+        if (historyRef.current.past.length > MAX_UNDO_HISTORY) {
+          historyRef.current.past.shift();
+        }
+        historyRef.current.present = cloneSnapshot(next);
+        historyRef.current.future = [];
+        draftRef.current = next;
+        setDraft(next);
+        syncHistoryCounts();
+        return;
+      }
+
+      if (!pendingBurstBaseRef.current) {
+        pendingBurstBaseRef.current = cloneSnapshot(current);
+      }
+      historyRef.current.future = [];
+      draftRef.current = next;
+      setDraft(next);
+      syncHistoryCounts();
+
+      if (textCommitTimerRef.current !== null) {
+        window.clearTimeout(textCommitTimerRef.current);
+      }
+      textCommitTimerRef.current = window.setTimeout(() => {
+        textCommitTimerRef.current = null;
+        flushPendingBurst();
+        syncHistoryCounts();
+      }, 450);
+    },
+    [flushPendingBurst, syncHistoryCounts]
+  );
+
+  const handleUndo = useCallback(() => {
+    flushPendingBurst();
+    if (historyRef.current.past.length === 0) {
+      syncHistoryCounts();
+      return;
+    }
+    const previous = historyRef.current.past.pop()!;
+    historyRef.current.future.push(cloneSnapshot(draftRef.current));
+    historyRef.current.present = cloneSnapshot(previous);
+    const nextView = cloneSnapshot(previous);
+    draftRef.current = nextView;
+    setDraft(nextView);
+    syncHistoryCounts();
+  }, [flushPendingBurst, syncHistoryCounts]);
+
+  const handleRedo = useCallback(() => {
+    flushPendingBurst();
+    if (historyRef.current.future.length === 0) {
+      syncHistoryCounts();
+      return;
+    }
+    const next = historyRef.current.future.pop()!;
+    historyRef.current.past.push(cloneSnapshot(draftRef.current));
+    if (historyRef.current.past.length > MAX_UNDO_HISTORY) {
+      historyRef.current.past.shift();
+    }
+    historyRef.current.present = cloneSnapshot(next);
+    const nextView = cloneSnapshot(next);
+    draftRef.current = nextView;
+    setDraft(nextView);
+    syncHistoryCounts();
+  }, [flushPendingBurst, syncHistoryCounts]);
+
   // Hydrate state when opening existing or new note
   useEffect(() => {
-    if (existingNote) {
+    const hydrationKey =
+      noteId > 0
+        ? `existing:${noteId}:${existingNote ? 'ready' : 'missing'}`
+        : `new:${initialType}:${initialNotebookId ?? 'none'}`;
+
+    if (hydratedKeyRef.current === hydrationKey) return;
+
+    if (noteId > 0 && existingNote) {
+      hydratedKeyRef.current = hydrationKey;
       setCurrentNoteId(existingNote.id);
-      setTitle(existingNote.title);
-      setContent(existingNote.content);
-      setNoteType(existingNote.type);
-      setNotebookId(existingNote.notebookId);
-      setNotebookName(existingNote.notebookName || 'Uncategorized');
-      setTagsCsv(existingNote.tagsCsv || '');
-      setColorHex(existingNote.colorHex || '#FFFFFF');
-      setIsPinned(existingNote.isPinned);
-      setIsFavorite(existingNote.isFavorite);
-      setIsPrivate(existingNote.isPrivate);
-      setNoteFont(existingNote.fontName || settings.editorFontFamily);
-      setNoteFontSize(existingNote.fontSizeSp || settings.editorFontSizeSp);
-      setSketchPath(existingNote.sketchPath || null);
+
+      let parsedChecklist: ChecklistItem[] = [];
+      try {
+        const raw = JSON.parse(existingNote.checklistJson || '[]');
+        if (Array.isArray(raw)) parsedChecklist = raw;
+      } catch {
+        parsedChecklist = [];
+      }
+
+      let parsedAttachments: NoteAttachment[] = [];
+      try {
+        const raw = JSON.parse(existingNote.attachmentsJson || '[]');
+        if (Array.isArray(raw)) parsedAttachments = raw;
+      } catch {
+        parsedAttachments = [];
+      }
+
+      let parsedSmartCard: SmartCardMeta = {
+        url: '',
+        title: '',
+        description: '',
+        category: 'Bookmark',
+      };
+      if (existingNote.smartCardMetaJson) {
+        try {
+          parsedSmartCard = JSON.parse(existingNote.smartCardMetaJson);
+        } catch {
+          // Keep default
+        }
+      }
+
+      let parsedTable: TableData = {
+        rows: 2,
+        cols: 2,
+        cells: [
+          ['', ''],
+          ['', ''],
+        ],
+      };
+      if (existingNote.tableDataJson) {
+        try {
+          parsedTable = JSON.parse(existingNote.tableDataJson);
+        } catch {
+          // Keep default
+        }
+      }
+
+      const initialSnapshot: EditorSnapshot = {
+        title: existingNote.title,
+        content: existingNote.content,
+        noteType: existingNote.type,
+        notebookId: existingNote.notebookId,
+        notebookName: existingNote.notebookName || 'Uncategorized',
+        tagsCsv: existingNote.tagsCsv || '',
+        colorHex: existingNote.colorHex || '#FFFFFF',
+        isPinned: existingNote.isPinned,
+        isFavorite: existingNote.isFavorite,
+        isPrivate: existingNote.isPrivate,
+        noteFont: existingNote.fontName || settings.editorFontFamily,
+        noteFontSize: existingNote.fontSizeSp || settings.editorFontSizeSp,
+        checklistItems: parsedChecklist,
+        attachments: parsedAttachments,
+        sketchPath: existingNote.sketchPath || null,
+        smartCardMeta: parsedSmartCard,
+        tableData: parsedTable,
+      };
+
+      if (textCommitTimerRef.current !== null) {
+        window.clearTimeout(textCommitTimerRef.current);
+        textCommitTimerRef.current = null;
+      }
+      pendingBurstBaseRef.current = null;
+      historyRef.current = {
+        past: [],
+        present: cloneSnapshot(initialSnapshot),
+        future: [],
+      };
+      draftRef.current = initialSnapshot;
+      setDraft(initialSnapshot);
+      setHistoryCounts({ past: 0, future: 0 });
 
       if (existingNote.isPrivate && !isPrivateSafeUnlocked) {
         setShowAuthGate(true);
       }
+    } else if (noteId === 0) {
+      hydratedKeyRef.current = hydrationKey;
+      setCurrentNoteId(0);
 
-      try {
-        const parsedChecklist = JSON.parse(existingNote.checklistJson || '[]');
-        setChecklistItems(Array.isArray(parsedChecklist) ? parsedChecklist : []);
-      } catch {
-        setChecklistItems([]);
-      }
-
-      try {
-        const parsedAtt = JSON.parse(existingNote.attachmentsJson || '[]');
-        setAttachments(Array.isArray(parsedAtt) ? parsedAtt : []);
-      } catch {
-        setAttachments([]);
-      }
-
-      if (existingNote.smartCardMetaJson) {
-        try {
-          setSmartCardMeta(JSON.parse(existingNote.smartCardMetaJson));
-        } catch {
-          // Keep default
-        }
-      }
-
-      if (existingNote.tableDataJson) {
-        try {
-          setTableData(JSON.parse(existingNote.tableDataJson));
-        } catch {
-          // Keep default
-        }
-      }
-    } else if (noteId === 0 && currentNoteId === 0) {
       const randomPalette = ['#EDE7F6', '#E3F2FD', '#E8F5E9', '#FFF3E0', '#FCE4EC'];
       const defaultColor =
         settings.defaultNoteColorMode === 'CHOOSE_COLOR'
@@ -180,64 +475,145 @@ export function NoteEditorScreen({
           : settings.defaultNoteColorMode === 'THEME'
           ? '#EDE7F6'
           : randomPalette[Math.floor(Math.random() * randomPalette.length)];
-      setColorHex(defaultColor);
-      setNoteType(initialType);
-      if (initialNotebookId) {
-        const nb = allNotebooks.find((item) => item.id === initialNotebookId);
-        if (nb) {
-          setNotebookId(nb.id);
-          setNotebookName(nb.name);
-        }
-      } else {
-        setNotebookId(null);
-        setNotebookName('Uncategorized');
-      }
+
+      const nb = initialNotebookId
+        ? allNotebooks.find((item) => item.id === initialNotebookId)
+        : undefined;
+
+      const initialSnapshot = createEmptySnapshot(
+        initialType,
+        settings.editorFontFamily,
+        settings.editorFontSizeSp
+      );
+      initialSnapshot.colorHex = defaultColor;
+      initialSnapshot.notebookId = nb ? nb.id : null;
+      initialSnapshot.notebookName = nb ? nb.name : 'Uncategorized';
       if (initialType === 'CHECKLIST') {
-        setChecklistItems([
+        initialSnapshot.checklistItems = [
           { id: crypto.randomUUID(), text: '', isChecked: false, indentLevel: 0 },
-        ]);
+        ];
       }
+
+      if (textCommitTimerRef.current !== null) {
+        window.clearTimeout(textCommitTimerRef.current);
+        textCommitTimerRef.current = null;
+      }
+      pendingBurstBaseRef.current = null;
+      historyRef.current = {
+        past: [],
+        present: cloneSnapshot(initialSnapshot),
+        future: [],
+      };
+      draftRef.current = initialSnapshot;
+      setDraft(initialSnapshot);
+      setHistoryCounts({ past: 0, future: 0 });
     }
-  }, [existingNote?.id, noteId, currentNoteId, initialType, initialNotebookId, allNotebooks]);
+  }, [
+    existingNote,
+    noteId,
+    initialType,
+    initialNotebookId,
+    allNotebooks,
+    settings.defaultNoteColorMode,
+    settings.chosenDefaultColorHex,
+    settings.editorFontFamily,
+    settings.editorFontSizeSp,
+    isPrivateSafeUnlocked,
+  ]);
+
+  // Keyboard shortcuts for Undo (Ctrl/Cmd+Z) and Redo (Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y)
+  useEffect(() => {
+    if (showSketchCanvas || showAuthGate) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+      } else if (key === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showSketchCanvas, showAuthGate, handleUndo, handleRedo]);
+
+  const {
+    title,
+    content,
+    noteType,
+    notebookId,
+    notebookName,
+    tagsCsv,
+    colorHex,
+    isPinned,
+    isFavorite,
+    isPrivate,
+    noteFont,
+    noteFontSize,
+    checklistItems,
+    attachments,
+    sketchPath,
+    smartCardMeta,
+    tableData,
+  } = draft;
+
+  const canUndo = historyCounts.past > 0;
+  const canRedo = historyCounts.future > 0;
+
+  function derivedHasTableText(td: TableData) {
+    return td.cells.some((row) => row.some((c) => c.trim().length > 0));
+  }
 
   const buildNotePayload = (): Partial<Note> & { id?: number } => {
+    const cur = draftRef.current;
     const derivedType: NoteType =
-      checklistItems.length > 0 && noteType === 'TEXT' ? 'CHECKLIST' : noteType;
+      cur.checklistItems.length > 0 && cur.noteType === 'TEXT'
+        ? 'CHECKLIST'
+        : cur.noteType;
     return {
       id: currentNoteId,
-      title,
-      content,
+      title: cur.title,
+      content: cur.content,
       type: derivedType,
-      notebookId,
-      notebookName,
-      tagsCsv,
-      colorHex,
-      isPinned,
-      isFavorite,
-      isPrivate,
-      checklistJson: JSON.stringify(checklistItems),
-      attachmentsJson: JSON.stringify(attachments),
-      sketchPath,
+      notebookId: cur.notebookId,
+      notebookName: cur.notebookName,
+      tagsCsv: cur.tagsCsv,
+      colorHex: cur.colorHex,
+      isPinned: cur.isPinned,
+      isFavorite: cur.isFavorite,
+      isPrivate: cur.isPrivate,
+      checklistJson: JSON.stringify(cur.checklistItems),
+      attachmentsJson: JSON.stringify(cur.attachments),
+      sketchPath: cur.sketchPath,
       smartCardMetaJson:
         derivedType === 'SMART_CARD' || derivedType === 'LINK_BOOKMARK'
-          ? JSON.stringify(smartCardMeta)
+          ? JSON.stringify(cur.smartCardMeta)
           : null,
-      tableDataJson: derivedType === 'TABLE' ? JSON.stringify(tableData) : null,
-      fontName: noteFont,
-      fontSizeSp: noteFontSize,
+      tableDataJson: derivedType === 'TABLE' ? JSON.stringify(cur.tableData) : null,
+      fontName: cur.noteFont,
+      fontSizeSp: cur.noteFontSize,
     };
   };
 
   const handleSave = (showToast = true): number => {
+    flushPendingBurst();
+    syncHistoryCounts();
+    const cur = draftRef.current;
     const payload = buildNotePayload();
     const hasContent =
-      Boolean(title.trim()) ||
-      Boolean(content.trim()) ||
-      checklistItems.length > 0 ||
-      attachments.length > 0 ||
-      Boolean(sketchPath) ||
-      Boolean(smartCardMeta.url.trim()) ||
-      derivedHasTableText(tableData);
+      Boolean(cur.title.trim()) ||
+      Boolean(cur.content.trim()) ||
+      cur.checklistItems.length > 0 ||
+      cur.attachments.length > 0 ||
+      Boolean(cur.sketchPath) ||
+      Boolean(cur.smartCardMeta.url.trim()) ||
+      derivedHasTableText(cur.tableData);
     if (!hasContent && currentNoteId === 0) {
       return 0;
     }
@@ -251,10 +627,6 @@ export function NoteEditorScreen({
     return savedId;
   };
 
-  function derivedHasTableText(td: TableData) {
-    return td.cells.some((row) => row.some((c) => c.trim().length > 0));
-  }
-
   const handleBack = () => {
     handleSave(false);
     onBack();
@@ -262,29 +634,30 @@ export function NoteEditorScreen({
 
   const handleFormatAction = (snippet: string, wrapPair?: [string, string]) => {
     const el = contentTextareaRef.current;
+    const curContent = draftRef.current.content;
     if (!el) {
-      setContent((prev) => prev + snippet);
+      applyDraftChange((prev) => ({ ...prev, content: prev.content + snippet }), 'immediate');
       return;
     }
-    const start = el.selectionStart ?? content.length;
-    const end = el.selectionEnd ?? content.length;
-    const selected = content.slice(start, end);
+    const start = el.selectionStart ?? curContent.length;
+    const end = el.selectionEnd ?? curContent.length;
+    const selected = curContent.slice(start, end);
 
     let nextText: string;
     let nextCursor: number;
     if (wrapPair && selected.length > 0) {
       nextText =
-        content.slice(0, start) +
+        curContent.slice(0, start) +
         wrapPair[0] +
         selected +
         wrapPair[1] +
-        content.slice(end);
+        curContent.slice(end);
       nextCursor = end + wrapPair[0].length + wrapPair[1].length;
     } else {
-      nextText = content.slice(0, start) + snippet + content.slice(end);
+      nextText = curContent.slice(0, start) + snippet + curContent.slice(end);
       nextCursor = start + snippet.length;
     }
-    setContent(nextText);
+    applyDraftChange((prev) => ({ ...prev, content: nextText }), 'immediate');
     requestAnimationFrame(() => {
       el.focus();
       el.setSelectionRange(nextCursor, nextCursor);
@@ -311,34 +684,55 @@ export function NoteEditorScreen({
         addedTimestamp: Date.now(),
       });
     }
-    setAttachments((prev) => [...prev, ...added]);
+    applyDraftChange(
+      (prev) => ({ ...prev, attachments: [...prev.attachments, ...added] }),
+      'immediate'
+    );
     emitToast(`Attached ${added.length} file(s)`);
     e.target.value = '';
   };
 
   const updateTableCell = (r: number, c: number, val: string) => {
-    setTableData((prev) => ({
-      ...prev,
-      cells: prev.cells.map((row, ri) =>
-        ri === r ? row.map((cell, ci) => (ci === c ? val : cell)) : row
-      ),
-    }));
+    applyDraftChange(
+      (prev) => ({
+        ...prev,
+        tableData: {
+          ...prev.tableData,
+          cells: prev.tableData.cells.map((row, ri) =>
+            ri === r ? row.map((cell, ci) => (ci === c ? val : cell)) : row
+          ),
+        },
+      }),
+      'coalesce'
+    );
   };
 
   const addTableRow = () => {
-    setTableData((prev) => ({
-      rows: prev.rows + 1,
-      cols: prev.cols,
-      cells: [...prev.cells, Array(prev.cols).fill('')],
-    }));
+    applyDraftChange(
+      (prev) => ({
+        ...prev,
+        tableData: {
+          rows: prev.tableData.rows + 1,
+          cols: prev.tableData.cols,
+          cells: [...prev.tableData.cells, Array(prev.tableData.cols).fill('')],
+        },
+      }),
+      'immediate'
+    );
   };
 
   const addTableCol = () => {
-    setTableData((prev) => ({
-      rows: prev.rows,
-      cols: prev.cols + 1,
-      cells: prev.cells.map((row) => [...row, '']),
-    }));
+    applyDraftChange(
+      (prev) => ({
+        ...prev,
+        tableData: {
+          rows: prev.tableData.rows,
+          cols: prev.tableData.cols + 1,
+          cells: prev.tableData.cells.map((row) => [...row, '']),
+        },
+      }),
+      'immediate'
+    );
   };
 
   const surfaceColor = resolveNoteCardSurface(colorHex, isDarkTheme);
@@ -348,8 +742,14 @@ export function NoteEditorScreen({
       <DrawingCanvas
         initialImageDataUrl={sketchPath}
         onSaveDrawing={(dataUrl) => {
-          setSketchPath(dataUrl);
-          setNoteType((t) => (t === 'TEXT' ? 'SKETCH' : t));
+          applyDraftChange(
+            (prev) => ({
+              ...prev,
+              sketchPath: dataUrl,
+              noteType: prev.noteType === 'TEXT' ? 'SKETCH' : prev.noteType,
+            }),
+            'immediate'
+          );
           setShowSketchCanvas(false);
           emitToast('Sketch saved to note');
         }}
@@ -381,9 +781,34 @@ export function NoteEditorScreen({
         </div>
 
         <div className="flex w-full sm:w-auto flex-wrap items-center justify-between sm:justify-end gap-1">
+          <div className="flex items-center gap-0.5 rounded-xl border border-black/10 dark:border-white/15 bg-white/50 dark:bg-black/20 p-0.5 mr-0.5">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!canUndo}
+              className="rounded-lg p-1.5 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-opacity"
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+            >
+              <Undo2 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!canRedo}
+              className="rounded-lg p-1.5 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-opacity"
+              title="Redo (Ctrl+Y)"
+              aria-label="Redo"
+            >
+              <Redo2 className="h-4 w-4" />
+            </button>
+          </div>
+
           <button
             type="button"
-            onClick={() => setIsPinned((v) => !v)}
+            onClick={() =>
+              applyDraftChange((prev) => ({ ...prev, isPinned: !prev.isPinned }), 'immediate')
+            }
             className={`rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10 ${
               isPinned ? 'text-[#673AB7] dark:text-[#B388FF]' : ''
             }`}
@@ -394,7 +819,12 @@ export function NoteEditorScreen({
 
           <button
             type="button"
-            onClick={() => setIsFavorite((v) => !v)}
+            onClick={() =>
+              applyDraftChange(
+                (prev) => ({ ...prev, isFavorite: !prev.isFavorite }),
+                'immediate'
+              )
+            }
             className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
             title={isFavorite ? 'Remove favorite' : 'Mark favorite'}
           >
@@ -427,7 +857,10 @@ export function NoteEditorScreen({
                       key={swatch.hex}
                       type="button"
                       onClick={() => {
-                        setColorHex(swatch.hex);
+                        applyDraftChange(
+                          (prev) => ({ ...prev, colorHex: swatch.hex }),
+                          'immediate'
+                        );
                         setShowColorMenu(false);
                       }}
                       style={{ backgroundColor: swatch.hex }}
@@ -511,9 +944,15 @@ export function NoteEditorScreen({
             value={notebookId ?? ''}
             onChange={(e) => {
               const id = e.target.value ? Number(e.target.value) : null;
-              setNotebookId(id);
               const found = allNotebooks.find((n) => n.id === id);
-              setNotebookName(found ? found.name : 'Uncategorized');
+              applyDraftChange(
+                (prev) => ({
+                  ...prev,
+                  notebookId: id,
+                  notebookName: found ? found.name : 'Uncategorized',
+                }),
+                'immediate'
+              );
             }}
             className="bg-transparent font-medium focus:outline-none max-w-[140px] sm:max-w-[200px] truncate"
           >
@@ -532,12 +971,24 @@ export function NoteEditorScreen({
           value={noteType}
           onChange={(e) => {
             const nextType = e.target.value as NoteType;
-            setNoteType(nextType);
-            if (nextType === 'CHECKLIST' && checklistItems.length === 0) {
-              setChecklistItems([
-                { id: crypto.randomUUID(), text: '', isChecked: false, indentLevel: 0 },
-              ]);
-            }
+            applyDraftChange(
+              (prev) => ({
+                ...prev,
+                noteType: nextType,
+                checklistItems:
+                  nextType === 'CHECKLIST' && prev.checklistItems.length === 0
+                    ? [
+                        {
+                          id: crypto.randomUUID(),
+                          text: '',
+                          isChecked: false,
+                          indentLevel: 0,
+                        },
+                      ]
+                    : prev.checklistItems,
+              }),
+              'immediate'
+            );
           }}
           aria-label="Note type"
           className="max-w-full rounded-lg border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 px-2.5 py-1.5 font-medium focus:outline-none"
@@ -554,7 +1005,12 @@ export function NoteEditorScreen({
           <input
             type="text"
             value={tagsCsv}
-            onChange={(e) => setTagsCsv(e.target.value)}
+            onChange={(e) =>
+              applyDraftChange(
+                (prev) => ({ ...prev, tagsCsv: e.target.value }),
+                'coalesce'
+              )
+            }
             placeholder="Tags (comma-separated)..."
             className="w-full min-w-0 bg-transparent focus:outline-none placeholder:text-[#4A4458]/60 dark:placeholder:text-[#C8C0DD]/60"
           />
@@ -564,7 +1020,7 @@ export function NoteEditorScreen({
           type="button"
           onClick={() => {
             const next = !isPrivate;
-            setIsPrivate(next);
+            applyDraftChange((prev) => ({ ...prev, isPrivate: next }), 'immediate');
             emitToast(next ? 'Moved to PrivateSafe' : 'Removed from PrivateSafe');
           }}
           className={`ml-auto shrink-0 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-semibold transition-colors ${
@@ -589,7 +1045,12 @@ export function NoteEditorScreen({
           <input
             type="text"
             value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) =>
+              applyDraftChange(
+                (prev) => ({ ...prev, title: e.target.value }),
+                'coalesce'
+              )
+            }
             placeholder="Note Title"
             style={{ fontFamily: getCssFontFamily(noteFont) }}
             className="w-full bg-transparent text-2xl sm:text-3xl font-bold tracking-tight placeholder:text-[#4A4458]/40 dark:placeholder:text-[#C8C0DD]/40 focus:outline-none"
@@ -623,7 +1084,13 @@ export function NoteEditorScreen({
                   type="url"
                   value={smartCardMeta.url}
                   onChange={(e) =>
-                    setSmartCardMeta((prev) => ({ ...prev, url: e.target.value }))
+                    applyDraftChange(
+                      (prev) => ({
+                        ...prev,
+                        smartCardMeta: { ...prev.smartCardMeta, url: e.target.value },
+                      }),
+                      'coalesce'
+                    )
                   }
                   placeholder="https://example.com"
                   className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
@@ -632,7 +1099,13 @@ export function NoteEditorScreen({
                   type="text"
                   value={smartCardMeta.category}
                   onChange={(e) =>
-                    setSmartCardMeta((prev) => ({ ...prev, category: e.target.value }))
+                    applyDraftChange(
+                      (prev) => ({
+                        ...prev,
+                        smartCardMeta: { ...prev.smartCardMeta, category: e.target.value },
+                      }),
+                      'coalesce'
+                    )
                   }
                   placeholder="Category (Article, Tool, Reference)"
                   className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
@@ -641,7 +1114,13 @@ export function NoteEditorScreen({
                   type="text"
                   value={smartCardMeta.title}
                   onChange={(e) =>
-                    setSmartCardMeta((prev) => ({ ...prev, title: e.target.value }))
+                    applyDraftChange(
+                      (prev) => ({
+                        ...prev,
+                        smartCardMeta: { ...prev.smartCardMeta, title: e.target.value },
+                      }),
+                      'coalesce'
+                    )
                   }
                   placeholder="Card Title"
                   className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
@@ -650,7 +1129,16 @@ export function NoteEditorScreen({
                   type="text"
                   value={smartCardMeta.description}
                   onChange={(e) =>
-                    setSmartCardMeta((prev) => ({ ...prev, description: e.target.value }))
+                    applyDraftChange(
+                      (prev) => ({
+                        ...prev,
+                        smartCardMeta: {
+                          ...prev.smartCardMeta,
+                          description: e.target.value,
+                        },
+                      }),
+                      'coalesce'
+                    )
                   }
                   placeholder="Short description"
                   className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
@@ -726,7 +1214,9 @@ export function NoteEditorScreen({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSketchPath(null)}
+                    onClick={() =>
+                      applyDraftChange((prev) => ({ ...prev, sketchPath: null }), 'immediate')
+                    }
                     className="flex items-center gap-1 font-semibold text-red-600 hover:underline"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -753,10 +1243,21 @@ export function NoteEditorScreen({
                 <button
                   type="button"
                   onClick={() =>
-                    setChecklistItems((prev) => [
-                      ...prev,
-                      { id: crypto.randomUUID(), text: '', isChecked: false, indentLevel: 0 },
-                    ])
+                    applyDraftChange(
+                      (prev) => ({
+                        ...prev,
+                        checklistItems: [
+                          ...prev.checklistItems,
+                          {
+                            id: crypto.randomUUID(),
+                            text: '',
+                            isChecked: false,
+                            indentLevel: 0,
+                          },
+                        ],
+                      }),
+                      'immediate'
+                    )
                   }
                   className="flex items-center gap-1 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
                 >
@@ -775,10 +1276,14 @@ export function NoteEditorScreen({
                     type="checkbox"
                     checked={item.isChecked}
                     onChange={(e) =>
-                      setChecklistItems((prev) =>
-                        prev.map((c, i) =>
-                          i === idx ? { ...c, isChecked: e.target.checked } : c
-                        )
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          checklistItems: prev.checklistItems.map((c, i) =>
+                            i === idx ? { ...c, isChecked: e.target.checked } : c
+                          ),
+                        }),
+                        'immediate'
                       )
                     }
                     className="h-4 w-4 rounded accent-[#673AB7]"
@@ -787,8 +1292,14 @@ export function NoteEditorScreen({
                     type="text"
                     value={item.text}
                     onChange={(e) =>
-                      setChecklistItems((prev) =>
-                        prev.map((c, i) => (i === idx ? { ...c, text: e.target.value } : c))
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          checklistItems: prev.checklistItems.map((c, i) =>
+                            i === idx ? { ...c, text: e.target.value } : c
+                          ),
+                        }),
+                        'coalesce'
                       )
                     }
                     placeholder="Checklist item..."
@@ -799,12 +1310,16 @@ export function NoteEditorScreen({
                   <button
                     type="button"
                     onClick={() =>
-                      setChecklistItems((prev) =>
-                        prev.map((c, i) =>
-                          i === idx
-                            ? { ...c, indentLevel: Math.max(0, c.indentLevel - 1) }
-                            : c
-                        )
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          checklistItems: prev.checklistItems.map((c, i) =>
+                            i === idx
+                              ? { ...c, indentLevel: Math.max(0, c.indentLevel - 1) }
+                              : c
+                          ),
+                        }),
+                        'immediate'
                       )
                     }
                     className="rounded p-1 opacity-60 hover:opacity-100"
@@ -815,12 +1330,16 @@ export function NoteEditorScreen({
                   <button
                     type="button"
                     onClick={() =>
-                      setChecklistItems((prev) =>
-                        prev.map((c, i) =>
-                          i === idx
-                            ? { ...c, indentLevel: Math.min(3, c.indentLevel + 1) }
-                            : c
-                        )
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          checklistItems: prev.checklistItems.map((c, i) =>
+                            i === idx
+                              ? { ...c, indentLevel: Math.min(3, c.indentLevel + 1) }
+                              : c
+                          ),
+                        }),
+                        'immediate'
                       )
                     }
                     className="rounded p-1 opacity-60 hover:opacity-100"
@@ -831,7 +1350,13 @@ export function NoteEditorScreen({
                   <button
                     type="button"
                     onClick={() =>
-                      setChecklistItems((prev) => prev.filter((_, i) => i !== idx))
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          checklistItems: prev.checklistItems.filter((_, i) => i !== idx),
+                        }),
+                        'immediate'
+                      )
                     }
                     className="rounded p-1 opacity-60 hover:opacity-100 text-red-600"
                     title="Remove item"
@@ -855,7 +1380,12 @@ export function NoteEditorScreen({
           <textarea
             ref={contentTextareaRef}
             value={content}
-            onChange={(e) => setContent(e.target.value)}
+            onChange={(e) =>
+              applyDraftChange(
+                (prev) => ({ ...prev, content: e.target.value }),
+                'coalesce'
+              )
+            }
             spellCheck={settings.spellCheckEnabled}
             placeholder="Start typing your note here..."
             rows={14}
@@ -900,7 +1430,13 @@ export function NoteEditorScreen({
                         <button
                           type="button"
                           onClick={() =>
-                            setAttachments((prev) => prev.filter((a) => a.id !== att.id))
+                            applyDraftChange(
+                              (prev) => ({
+                                ...prev,
+                                attachments: prev.attachments.filter((a) => a.id !== att.id),
+                              }),
+                              'immediate'
+                            )
                           }
                           className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
                           title="Remove attachment"
@@ -934,10 +1470,12 @@ export function NoteEditorScreen({
         currentFontSizeSp={noteFontSize}
         onFormatAction={handleFormatAction}
         onFontChange={(newFont) => {
-          setNoteFont(newFont);
+          applyDraftChange((prev) => ({ ...prev, noteFont: newFont }), 'immediate');
           emitToast(`Font: ${newFont}`);
         }}
-        onFontSizeChange={(newSize) => setNoteFontSize(newSize)}
+        onFontSizeChange={(newSize) =>
+          applyDraftChange((prev) => ({ ...prev, noteFontSize: newSize }), 'coalesce')
+        }
         onAddAttachment={() => fileInputRef.current?.click()}
         onOpenSketch={() => setShowSketchCanvas(true)}
       />

@@ -22,6 +22,7 @@ import {
 import {
   appendHistorySnapshot,
   DatabaseState,
+  deleteNotebooksBatchWithActionInState,
   deleteNotebookWithActionInState,
   loadDatabaseState,
   loadSettings,
@@ -99,9 +100,16 @@ interface NotesContextValue {
     targetNotebookId?: number | null,
     targetNotebookName?: string
   ) => void;
+  deleteNotebooksWithAction: (
+    notebookIds: number[],
+    action: DeleteNotebookAction,
+    targetNotebookId?: number | null,
+    targetNotebookName?: string
+  ) => void;
   deleteNotebook: (notebook: Notebook) => void;
   createTag: (name: string, colorHex: string) => void;
   deleteTag: (tagId: number) => void;
+  deleteTags: (tagIds: number[]) => void;
   updateSettings: (newSettings: AppSettings) => void;
   setPrivateSafePasscode: (passcode: string) => void;
   unlockPrivateSafe: (passcode: string) => boolean;
@@ -723,6 +731,38 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     [emitToast]
   );
 
+  const deleteNotebooksWithAction = useCallback(
+    (
+      notebookIds: number[],
+      action: DeleteNotebookAction,
+      targetNotebookId: number | null = null,
+      targetNotebookName = 'Uncategorized'
+    ) => {
+      if (notebookIds.length === 0) return;
+      const idSet = new Set(notebookIds);
+      setDb((prev) =>
+        deleteNotebooksBatchWithActionInState(
+          prev,
+          notebookIds,
+          action,
+          targetNotebookId,
+          targetNotebookName
+        )
+      );
+      setFilterState((prev) =>
+        prev.selectedNotebookId !== null && idSet.has(prev.selectedNotebookId)
+          ? { ...prev, selectedNotebookId: null }
+          : prev
+      );
+      emitToast(
+        notebookIds.length === 1
+          ? 'Notebook deleted successfully'
+          : `Deleted ${notebookIds.length} notebooks`
+      );
+    },
+    [emitToast]
+  );
+
   const deleteNotebook = useCallback(
     (notebook: Notebook) => {
       deleteNotebookWithAction(notebook.id, 'MOVE_TO_UNCATEGORIZED');
@@ -756,21 +796,36 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     [emitToast]
   );
 
+  const deleteTags = useCallback(
+    (tagIds: number[]) => {
+      if (tagIds.length === 0) return;
+      const idSet = new Set(tagIds);
+      const deletedNames = new Set(
+        dbRef.current.tags
+          .filter((t) => idSet.has(t.id))
+          .map((t) => t.name.toLowerCase())
+      );
+      setDb((prev) => ({
+        ...prev,
+        tags: prev.tags.filter((t) => !idSet.has(t.id)),
+      }));
+      setFilterState((prev) =>
+        prev.selectedTag && deletedNames.has(prev.selectedTag.toLowerCase())
+          ? { ...prev, selectedTag: null }
+          : prev
+      );
+      emitToast(
+        tagIds.length === 1 ? 'Tag deleted' : `Deleted ${tagIds.length} tags`
+      );
+    },
+    [emitToast]
+  );
+
   const deleteTag = useCallback(
     (tagId: number) => {
-      setDb((prev) => {
-        const target = prev.tags.find((t) => t.id === tagId);
-        if (target && filterState.selectedTag === target.name) {
-          setFilterState((f) => ({ ...f, selectedTag: null }));
-        }
-        return {
-          ...prev,
-          tags: prev.tags.filter((t) => t.id !== tagId),
-        };
-      });
-      emitToast('Tag deleted');
+      deleteTags([tagId]);
     },
-    [emitToast, filterState.selectedTag]
+    [deleteTags]
   );
 
   const updateSettings = useCallback(
@@ -1606,9 +1661,11 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     moveNotebookUp,
     moveNotebookDown,
     deleteNotebookWithAction,
+    deleteNotebooksWithAction,
     deleteNotebook,
     createTag,
     deleteTag,
+    deleteTags,
     updateSettings,
     setPrivateSafePasscode,
     unlockPrivateSafe,

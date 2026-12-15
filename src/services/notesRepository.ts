@@ -162,6 +162,47 @@ export function appendHistorySnapshot(
   };
 }
 
+export function deleteNotebooksBatchWithActionInState(
+  state: DatabaseState,
+  notebookIds: number[],
+  action: DeleteNotebookAction,
+  targetNotebookId: number | null = null,
+  targetNotebookName = 'Uncategorized'
+): DatabaseState {
+  const deleteSet = new Set(notebookIds);
+  if (deleteSet.size === 0) return state;
+
+  const safeTargetId =
+    action === 'MOVE_TO_OTHER_NOTEBOOK' &&
+    targetNotebookId !== null &&
+    !deleteSet.has(targetNotebookId)
+      ? targetNotebookId
+      : null;
+  const safeTargetName = safeTargetId !== null ? targetNotebookName : 'Uncategorized';
+  const now = Date.now();
+
+  const updatedNotes = state.notes.map((note) => {
+    if (note.notebookId === null || !deleteSet.has(note.notebookId)) return note;
+    if (action === 'MOVE_TO_OTHER_NOTEBOOK' && safeTargetId !== null) {
+      return {
+        ...note,
+        notebookId: safeTargetId,
+        notebookName: safeTargetName,
+      };
+    }
+    if (action === 'MOVE_TO_TRASH') {
+      return { ...note, isInTrash: true, isPinned: false, trashedTimestamp: now };
+    }
+    return { ...note, notebookId: null, notebookName: 'Uncategorized' };
+  });
+
+  return {
+    ...state,
+    notes: updatedNotes,
+    notebooks: state.notebooks.filter((nb) => !deleteSet.has(nb.id)),
+  };
+}
+
 export function deleteNotebookWithActionInState(
   state: DatabaseState,
   notebookId: number,
@@ -169,25 +210,11 @@ export function deleteNotebookWithActionInState(
   targetNotebookId: number | null = null,
   targetNotebookName = 'Uncategorized'
 ): DatabaseState {
-  const now = Date.now();
-  const updatedNotes = state.notes.map((note) => {
-    if (note.notebookId !== notebookId) return note;
-    if (action === 'MOVE_TO_UNCATEGORIZED') {
-      return { ...note, notebookId: null, notebookName: 'Uncategorized' };
-    }
-    if (action === 'MOVE_TO_OTHER_NOTEBOOK') {
-      return {
-        ...note,
-        notebookId: targetNotebookId,
-        notebookName: targetNotebookName,
-      };
-    }
-    return { ...note, isInTrash: true, trashedTimestamp: now };
-  });
-
-  return {
-    ...state,
-    notes: updatedNotes,
-    notebooks: state.notebooks.filter((nb) => nb.id !== notebookId),
-  };
+  return deleteNotebooksBatchWithActionInState(
+    state,
+    [notebookId],
+    action,
+    targetNotebookId,
+    targetNotebookName
+  );
 }
