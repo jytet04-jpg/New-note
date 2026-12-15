@@ -40,6 +40,7 @@ import { useNotes } from '../context/NotesContext';
 import { Note, NoteType } from '../types/models';
 import {
   buildMindMapGraph,
+  extractNoteSubItems,
   MindMapDirection,
   MindMapGroupBy,
   MindMapNode,
@@ -534,8 +535,7 @@ export function MindMapScreen({
         nodeId: string;
         startClientX: number;
         startClientY: number;
-        origDx: number;
-        origDy: number;
+        dragOffsets: Array<{ id: string; origDx: number; origDy: number }>;
         moved: boolean;
       }
     | null
@@ -546,7 +546,7 @@ export function MindMapScreen({
   const pendingFrameRef = useRef<{
     pan?: { x: number; y: number };
     zoom?: number;
-    nodeOffset?: { nodeId: string; dx: number; dy: number };
+    nodeOffsetsPatch?: Record<string, { dx: number; dy: number }>;
   }>({});
 
   const handleNodeActionClick = useCallback(
@@ -623,12 +623,13 @@ export function MindMapScreen({
       if (pending.pan !== undefined) {
         setPan(pending.pan);
       }
-      if (pending.nodeOffset !== undefined) {
-        const { nodeId, dx, dy } = pending.nodeOffset;
-        setNodeOffsets((prev) => ({
-          ...prev,
-          [nodeId]: { dx, dy },
-        }));
+      if (pending.nodeOffsetsPatch !== undefined) {
+        const nextOffsets = {
+          ...nodeOffsetsRef.current,
+          ...pending.nodeOffsetsPatch,
+        };
+        nodeOffsetsRef.current = nextOffsets;
+        setNodeOffsets(nextOffsets);
       }
     });
   }, []);
@@ -735,11 +736,16 @@ export function MindMapScreen({
         scheduleFrameCommit();
       } else if (drag.mode === 'NODE' && !isNavigateModeRef.current) {
         const z = zoomRef.current || 1;
-        pendingFrameRef.current.nodeOffset = {
-          nodeId: drag.nodeId,
-          dx: drag.origDx + dx / z,
-          dy: drag.origDy + dy / z,
-        };
+        const deltaGraphX = dx / z;
+        const deltaGraphY = dy / z;
+        const patch: Record<string, { dx: number; dy: number }> = {};
+        for (const item of drag.dragOffsets) {
+          patch[item.id] = {
+            dx: item.origDx + deltaGraphX,
+            dy: item.origDy + deltaGraphY,
+          };
+        }
+        pendingFrameRef.current.nodeOffsetsPatch = patch;
         scheduleFrameCommit();
       }
     };
@@ -753,11 +759,10 @@ export function MindMapScreen({
       pendingFrameRef.current = {};
       if (pending.zoom !== undefined) setZoom(pending.zoom);
       if (pending.pan !== undefined) setPan(pending.pan);
-      if (pending.nodeOffset !== undefined) {
-        const { nodeId, dx, dy } = pending.nodeOffset;
+      if (pending.nodeOffsetsPatch !== undefined) {
         const nextOffsets = {
           ...nodeOffsetsRef.current,
-          [nodeId]: { dx, dy },
+          ...pending.nodeOffsetsPatch,
         };
         nodeOffsetsRef.current = nextOffsets;
         setNodeOffsets(nextOffsets);
@@ -971,7 +976,56 @@ export function MindMapScreen({
       return;
     }
 
-    const currentOff = nodeOffsets[node.id] || { dx: 0, dy: 0 };
+    const targetIds = new Set<string>([node.id]);
+
+    if (node.kind === 'GROUP' || node.kind === 'NOTE') {
+      const childrenByParent = new Map<string, string[]>();
+      baseGraph.nodes.forEach((n) => {
+        if (n.parentId) {
+          const list = childrenByParent.get(n.parentId) || [];
+          list.push(n.id);
+          childrenByParent.set(n.parentId, list);
+        }
+      });
+      const queue = [node.id];
+      while (queue.length > 0) {
+        const currentId = queue.shift()!;
+        const children = childrenByParent.get(currentId) || [];
+        for (const childId of children) {
+          if (!targetIds.has(childId)) {
+            targetIds.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+
+      if (node.kind === 'GROUP' && groupBy === 'NOTEBOOK') {
+        const targetNotebookId = node.notebookId ?? null;
+        rawNotes.forEach((rn) => {
+          if ((rn.notebookId ?? null) === targetNotebookId) {
+            targetIds.add(`note_${rn.id}`);
+            const subs = extractNoteSubItems(rn);
+            subs.forEach((_, sIdx) => {
+              targetIds.add(`sub_${rn.id}_${sIdx}`);
+            });
+          }
+        });
+      } else if (node.kind === 'NOTE' && node.noteId) {
+        const rn = rawNotes.find((item) => item.id === node.noteId);
+        if (rn) {
+          const subs = extractNoteSubItems(rn);
+          subs.forEach((_, sIdx) => {
+            targetIds.add(`sub_${rn.id}_${sIdx}`);
+          });
+        }
+      }
+    }
+
+    const dragOffsets = Array.from(targetIds).map((id) => {
+      const off = nodeOffsetsRef.current[id] || { dx: 0, dy: 0 };
+      return { id, origDx: off.dx, origDy: off.dy };
+    });
+
     setSelectedNodeId(node.id);
     setSubItemInput('');
     activeDragRef.current = {
@@ -980,8 +1034,7 @@ export function MindMapScreen({
       nodeId: node.id,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      origDx: currentOff.dx,
-      origDy: currentOff.dy,
+      dragOffsets,
       moved: false,
     };
   };

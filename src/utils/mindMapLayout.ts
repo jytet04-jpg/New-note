@@ -72,7 +72,7 @@ const BRANCH_PALETTE = [
   '#E91E63', // Rose
 ];
 
-function extractNoteSubItems(note: Note): { label: string; isChecked?: boolean }[] {
+export function extractNoteSubItems(note: Note): { label: string; isChecked?: boolean }[] {
   const items: { label: string; isChecked?: boolean }[] = [];
 
   if (note.type === 'CHECKLIST' || (note.checklistJson && note.checklistJson !== '[]')) {
