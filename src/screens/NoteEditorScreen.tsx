@@ -220,6 +220,7 @@ export function NoteEditorScreen({
     saveNote,
     unlockPrivateSafe,
     setPrivateSafePasscode,
+    registerBackHandler,
     emitToast,
   } = useNotes();
 
@@ -631,6 +632,28 @@ export function NoteEditorScreen({
     handleSave(false);
     onBack();
   };
+
+  const handleBackRef = useRef(handleBack);
+  handleBackRef.current = handleBack;
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showAuthGate) {
+        onBack();
+        return true;
+      }
+      if (showSketchCanvas) {
+        setShowSketchCanvas(false);
+        return true;
+      }
+      if (showColorMenu) {
+        setShowColorMenu(false);
+        return true;
+      }
+      handleBackRef.current();
+      return true;
+    });
+  }, [registerBackHandler, showAuthGate, showSketchCanvas, showColorMenu, onBack]);
 
   const handleFormatAction = (snippet: string, wrapPair?: [string, string]) => {
     const el = contentTextareaRef.current;

@@ -70,6 +70,9 @@ interface NotesContextValue {
   dismissToast: () => void;
   emitToast: (message: string) => void;
   selectSection: (section: NavSection) => void;
+  goBackSection: () => boolean;
+  registerBackHandler: (handler: () => boolean) => () => void;
+  invokeRegisteredBackHandler: () => boolean;
   updateSearchQuery: (query: string) => void;
   setNotebookFilter: (notebookId: number | null) => void;
   setTagFilter: (tag: string | null) => void;
@@ -182,6 +185,13 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const skipNextLanPushRef = useRef<boolean>(false);
   const dbRef = useRef<DatabaseState>(db);
   dbRef.current = db;
+  const sectionHistoryRef = useRef<NavSection[]>([]);
+  const currentSectionRef = useRef<NavSection>(currentSection);
+  currentSectionRef.current = currentSection;
+  const backHandlersRef = useRef<Array<{ id: number; handler: () => boolean }>>([]);
+  const backHandlerSeqRef = useRef<number>(1);
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
 
   // Sync database state to localStorage ONLY on host (never write host notes into remote LAN client storage)
   useEffect(() => {
@@ -254,6 +264,57 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     const id = window.setTimeout(() => setToastMessage(null), 3200);
     return () => window.clearTimeout(id);
   }, [toastMessage]);
+
+  const selectSection = useCallback((nextSection: NavSection) => {
+    const cur = currentSectionRef.current;
+    if (cur === nextSection) return;
+    const hist = sectionHistoryRef.current;
+    if (hist[hist.length - 1] !== cur) {
+      hist.push(cur);
+      if (hist.length > 25) {
+        hist.shift();
+      }
+    }
+    setCurrentSection(nextSection);
+  }, []);
+
+  const goBackSection = useCallback((): boolean => {
+    const hist = sectionHistoryRef.current;
+    while (hist.length > 0) {
+      const prev = hist.pop()!;
+      if (prev !== currentSectionRef.current) {
+        setCurrentSection(prev);
+        return true;
+      }
+    }
+    if (currentSectionRef.current !== 'ALL_NOTES') {
+      setCurrentSection('ALL_NOTES');
+      return true;
+    }
+    return false;
+  }, []);
+
+  const registerBackHandler = useCallback((handler: () => boolean) => {
+    const id = backHandlerSeqRef.current++;
+    backHandlersRef.current.push({ id, handler });
+    return () => {
+      backHandlersRef.current = backHandlersRef.current.filter((item) => item.id !== id);
+    };
+  }, []);
+
+  const invokeRegisteredBackHandler = useCallback((): boolean => {
+    const handlers = backHandlersRef.current;
+    for (let i = handlers.length - 1; i >= 0; i--) {
+      try {
+        if (handlers[i].handler()) {
+          return true;
+        }
+      } catch {
+        // Ignore handler errors
+      }
+    }
+    return false;
+  }, []);
 
   const allNotebooks = useMemo(
     () =>
@@ -1055,8 +1116,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             isFavorite: Boolean(p.isFavorite),
             isArchived: Boolean(p.isArchived),
             isPrivate: Boolean(p.isPrivate),
-            isInTrash: false,
-            trashedTimestamp: 0,
+            isInTrash: Boolean(p.isInTrash),
+            trashedTimestamp: p.isInTrash ? p.trashedTimestamp || now : 0,
             createdTimestamp: p.createdTimestamp || now,
             updatedTimestamp: p.updatedTimestamp || now,
             checklistJson: p.checklistJson ?? '[]',
@@ -1127,6 +1188,17 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         mergedBundle.notes.push(...bundle.notes);
         mergedBundle.notebooks.push(...bundle.notebooks);
         mergedBundle.tags.push(...bundle.tags);
+        if (bundle.privateSafePasscode && !mergedBundle.privateSafePasscode) {
+          mergedBundle.privateSafePasscode = bundle.privateSafePasscode;
+        }
+      }
+      if (mergedBundle.privateSafePasscode && !settingsRef.current.privateSafePasscode) {
+        const updatedSettings = {
+          ...settingsRef.current,
+          privateSafePasscode: mergedBundle.privateSafePasscode,
+        };
+        setSettings(updatedSettings);
+        saveSettings(updatedSettings);
       }
       const count = ingestParsedBundle(mergedBundle, targetNotebookName);
       emitToast(`Imported ${count} note(s) across ${fileArray.length} file(s) offline`);
@@ -1153,8 +1225,22 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const restoreFullBackupJson = useCallback(
     (jsonString: string): number => {
       const bundle = parseContentToImportBundle(jsonString, 'backup.json', 'Uncategorized');
+      if (bundle.privateSafePasscode && !settingsRef.current.privateSafePasscode) {
+        const updatedSettings = {
+          ...settingsRef.current,
+          privateSafePasscode: bundle.privateSafePasscode,
+        };
+        setSettings(updatedSettings);
+        saveSettings(updatedSettings);
+      }
       const count = ingestParsedBundle(bundle, 'Uncategorized');
-      emitToast(`Restored ${count} note(s) with folders preserved`);
+      const privateCount = bundle.notes.filter((n) => n.isPrivate && !n.isInTrash).length;
+      const trashedCount = bundle.notes.filter((n) => n.isInTrash).length;
+      const extras: string[] = [];
+      if (privateCount > 0) extras.push(`${privateCount} in PrivateSafe`);
+      if (trashedCount > 0) extras.push(`${trashedCount} in Trash`);
+      const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : '';
+      emitToast(`Restored ${count} note(s) with folders preserved${suffix}`);
       return count;
     },
     [emitToast, ingestParsedBundle]
@@ -1626,7 +1712,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     toastMessage,
     dismissToast,
     emitToast,
-    selectSection: setCurrentSection,
+    selectSection,
+    goBackSection,
+    registerBackHandler,
+    invokeRegisteredBackHandler,
     updateSearchQuery: (query) =>
       setFilterState((prev) => ({ ...prev, searchQuery: query })),
     setNotebookFilter: (notebookId) =>

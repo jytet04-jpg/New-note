@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { NotesProvider, useNotes } from './context/NotesContext';
 import { Note, NoteType } from './types/models';
+import { isCapacitorNativePlatform } from './services/lanShareService';
 import { Sidebar } from './components/Sidebar';
 import { NoteInfoSheet } from './components/NoteInfoSheet';
 import { ExportModal } from './components/ExportModal';
@@ -22,6 +23,10 @@ import { MindMapScreen } from './screens/MindMapScreen';
 import { LocalNetworkScreen } from './screens/LocalNetworkScreen';
 import { LanAuthGate } from './components/LanAuthGate';
 
+interface WindowWithInkPadBack extends Window {
+  __inkpadHandleBack?: () => boolean;
+}
+
 function AppShell() {
   const {
     currentSection,
@@ -29,7 +34,14 @@ function AppShell() {
     rawNotes,
     toastMessage,
     dismissToast,
+    emitToast,
     selectSection,
+    goBackSection,
+    invokeRegisteredBackHandler,
+    updateSearchQuery,
+    setNotebookFilter,
+    setTagFilter,
+    setTypeFilter,
     lanModeReady,
     isLanClient,
     lanClientUnlocked,
@@ -42,6 +54,7 @@ function AppShell() {
   const [activeNoteIdForHistory, setActiveNoteIdForHistory] = useState<number | null>(null);
   const [selectedNoteForInfo, setSelectedNoteForInfo] = useState<Note | null>(null);
   const [selectedNoteForExport, setSelectedNoteForExport] = useState<Note | null>(null);
+  const lastRootBackAttemptRef = useRef<number>(0);
 
   const openEditorForNote = (noteId: number) => {
     setActiveNoteIdForHistory(null);
@@ -59,6 +72,125 @@ function AppShell() {
   const openHistoryForNote = (noteId: number) => {
     setActiveNoteIdForHistory(noteId);
   };
+
+  const handleInAppBack = useCallback(
+    (allowExitPrompt = true): boolean => {
+      if (selectedNoteForExport) {
+        setSelectedNoteForExport(null);
+        return true;
+      }
+      if (selectedNoteForInfo) {
+        setSelectedNoteForInfo(null);
+        return true;
+      }
+      if (mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+        return true;
+      }
+      if (invokeRegisteredBackHandler()) {
+        return true;
+      }
+      if (activeNoteIdForHistory !== null) {
+        setActiveNoteIdForHistory(null);
+        return true;
+      }
+      if (activeNoteIdForEdit !== null) {
+        setActiveNoteIdForEdit(null);
+        return true;
+      }
+      if (goBackSection()) {
+        return true;
+      }
+      if (
+        currentSection === 'ALL_NOTES' &&
+        (filterState.selectedNotebookId !== null ||
+          filterState.selectedTag !== null ||
+          filterState.selectedType !== null ||
+          filterState.searchQuery.trim() !== '')
+      ) {
+        setNotebookFilter(null);
+        setTagFilter(null);
+        setTypeFilter(null);
+        updateSearchQuery('');
+        return true;
+      }
+      if (allowExitPrompt && isCapacitorNativePlatform()) {
+        const now = Date.now();
+        if (now - lastRootBackAttemptRef.current > 2000) {
+          lastRootBackAttemptRef.current = now;
+          emitToast('Press back again to exit');
+          return true;
+        }
+      }
+      return false;
+    },
+    [
+      selectedNoteForExport,
+      selectedNoteForInfo,
+      mobileDrawerOpen,
+      invokeRegisteredBackHandler,
+      activeNoteIdForHistory,
+      activeNoteIdForEdit,
+      goBackSection,
+      currentSection,
+      filterState.selectedNotebookId,
+      filterState.selectedTag,
+      filterState.selectedType,
+      filterState.searchQuery,
+      setNotebookFilter,
+      setTagFilter,
+      setTypeFilter,
+      updateSearchQuery,
+      emitToast,
+    ]
+  );
+
+  const handleInAppBackRef = useRef(handleInAppBack);
+  handleInAppBackRef.current = handleInAppBack;
+
+  useEffect(() => {
+    const w = window as WindowWithInkPadBack;
+    w.__inkpadHandleBack = () => handleInAppBackRef.current(true);
+    return () => {
+      if (w.__inkpadHandleBack) {
+        delete w.__inkpadHandleBack;
+      }
+    };
+  }, []);
+
+  // Browser / mobile PWA back button fallback when not inside native Capacitor
+  const hasNavigableState =
+    Boolean(selectedNoteForExport) ||
+    Boolean(selectedNoteForInfo) ||
+    mobileDrawerOpen ||
+    activeNoteIdForHistory !== null ||
+    activeNoteIdForEdit !== null ||
+    currentSection !== 'ALL_NOTES' ||
+    filterState.selectedNotebookId !== null ||
+    filterState.selectedTag !== null ||
+    filterState.selectedType !== null;
+
+  useEffect(() => {
+    if (isCapacitorNativePlatform()) return;
+    if (hasNavigableState) {
+      const state = window.history.state as { __inkpadNav?: boolean } | null;
+      if (!state?.__inkpadNav) {
+        window.history.pushState({ __inkpadNav: true }, '');
+      }
+    }
+  }, [hasNavigableState]);
+
+  useEffect(() => {
+    if (isCapacitorNativePlatform()) return;
+    const onPopState = () => {
+      const handled = handleInAppBackRef.current(false);
+      if (handled) {
+        window.history.pushState({ __inkpadNav: true }, '');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const renderMainContent = () => {
     if (activeNoteIdForHistory !== null) {

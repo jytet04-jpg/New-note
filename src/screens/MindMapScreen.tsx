@@ -12,8 +12,10 @@ import {
   Folder,
   FolderPlus,
   GitBranch,
+  Hand,
   Image as ImageIcon,
   Link2,
+  Lock,
   Maximize2,
   Menu,
   Mic,
@@ -51,6 +53,7 @@ interface MindMapScreenProps {
 }
 
 const OFFSETS_STORAGE_KEY = 'ls_notes_mindmap_offsets_v1';
+const NAV_MODE_STORAGE_KEY = 'ls_notes_mindmap_nav_mode_v1';
 
 function loadSavedOffsets(): Record<string, { dx: number; dy: number }> {
   try {
@@ -63,6 +66,22 @@ function loadSavedOffsets(): Record<string, { dx: number; dy: number }> {
     // Ignore parse errors
   }
   return {};
+}
+
+function saveOffsetsToStorage(offsets: Record<string, { dx: number; dy: number }>) {
+  try {
+    localStorage.setItem(OFFSETS_STORAGE_KEY, JSON.stringify(offsets));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function loadSavedNavMode(): boolean {
+  try {
+    return localStorage.getItem(NAV_MODE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
 }
 
 function renderNoteTypeIcon(type?: NoteType, className = 'h-3.5 w-3.5') {
@@ -112,6 +131,7 @@ export function MindMapScreen({
     moveNoteToNotebook,
     addSubItemToNote,
     seedSampleMindMapWorkspace,
+    registerBackHandler,
     emitToast,
   } = useNotes();
 
@@ -119,6 +139,7 @@ export function MindMapScreen({
   const [direction, setDirection] = useState<MindMapDirection>('TREE_RIGHT');
   const [showCrossLinks, setShowCrossLinks] = useState(true);
   const [blueprintDarkCanvas, setBlueprintDarkCanvas] = useState(true);
+  const [isNavigateMode, setIsNavigateMode] = useState<boolean>(() => loadSavedNavMode());
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [nodeOffsets, setNodeOffsets] = useState<Record<string, { dx: number; dy: number }>>(
@@ -126,6 +147,9 @@ export function MindMapScreen({
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [isInteracting, setIsInteracting] = useState(false);
+  const [removingNodeIds, setRemovingNodeIds] = useState<Set<string>>(() => new Set());
 
   // Interactive Connect / Link mode
   const [isConnectMode, setIsConnectMode] = useState(false);
@@ -154,14 +178,65 @@ export function MindMapScreen({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const viewportRef = useRef<HTMLDivElement>(null);
 
-  // Persist dragged node offsets
+  const nodeOffsetsRef = useRef(nodeOffsets);
+  nodeOffsetsRef.current = nodeOffsets;
+  const isInteractingRef = useRef(false);
+  const removeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (removeTimerRef.current !== null) {
+        window.clearTimeout(removeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Persist navigation mode preference
   useEffect(() => {
     try {
-      localStorage.setItem(OFFSETS_STORAGE_KEY, JSON.stringify(nodeOffsets));
+      localStorage.setItem(NAV_MODE_STORAGE_KEY, isNavigateMode ? 'true' : 'false');
     } catch {
       // Ignore quota errors
     }
+  }, [isNavigateMode]);
+
+  // Persist dragged node offsets only when not actively dragging for 60fps touch performance
+  useEffect(() => {
+    if (!isInteractingRef.current) {
+      saveOffsetsToStorage(nodeOffsets);
+    }
   }, [nodeOffsets]);
+
+  // Hardware / mobile back button handling for Mind Map modals, connect mode & inspector
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (quickNoteModalOpen) {
+        setQuickNoteModalOpen(false);
+        return true;
+      }
+      if (quickBranchModalOpen) {
+        setQuickBranchModalOpen(false);
+        return true;
+      }
+      if (isConnectMode) {
+        setIsConnectMode(false);
+        setConnectSourceNoteId(null);
+        setCursorGraphPos(null);
+        return true;
+      }
+      if (selectedNodeId !== null) {
+        setSelectedNodeId(null);
+        return true;
+      }
+      return false;
+    });
+  }, [
+    registerBackHandler,
+    quickNoteModalOpen,
+    quickBranchModalOpen,
+    isConnectMode,
+    selectedNodeId,
+  ]);
 
   const hasAnyData = rawNotes.length > 0 || allNotebooks.length > 0;
   const accent = settings.accentColorHex || '#7C4DFF';
@@ -270,6 +345,7 @@ export function MindMapScreen({
         startClientY: number;
         origPanX: number;
         origPanY: number;
+        clickedNodeId?: string;
         moved: boolean;
       }
     | {
@@ -286,6 +362,12 @@ export function MindMapScreen({
   >(null);
 
   const [isPanningCursor, setIsPanningCursor] = useState(false);
+  const rafIdRef = useRef<number | null>(null);
+  const pendingFrameRef = useRef<{
+    pan?: { x: number; y: number };
+    zoom?: number;
+    nodeOffset?: { nodeId: string; dx: number; dy: number };
+  }>({});
 
   const handleNodeActionClick = useCallback(
     (node: MindMapNode) => {
@@ -346,7 +428,32 @@ export function MindMapScreen({
   const isConnectModeRef = useRef(isConnectMode);
   isConnectModeRef.current = isConnectMode;
 
-  // Global window pointer listeners for reliable dragging & two-finger pinch-to-zoom
+  const isNavigateModeRef = useRef(isNavigateMode);
+  isNavigateModeRef.current = isNavigateMode;
+
+  const scheduleFrameCommit = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      const pending = pendingFrameRef.current;
+      pendingFrameRef.current = {};
+      if (pending.zoom !== undefined) {
+        setZoom(pending.zoom);
+      }
+      if (pending.pan !== undefined) {
+        setPan(pending.pan);
+      }
+      if (pending.nodeOffset !== undefined) {
+        const { nodeId, dx, dy } = pending.nodeOffset;
+        setNodeOffsets((prev) => ({
+          ...prev,
+          [nodeId]: { dx, dy },
+        }));
+      }
+    });
+  }, []);
+
+  // Global window pointer listeners for rAF-throttled 60fps dragging & two-finger pinch-to-zoom
   useEffect(() => {
     const startPinchFromActivePointers = () => {
       const pts = Array.from(activePointersRef.current.values());
@@ -362,6 +469,9 @@ export function MindMapScreen({
         startPanY: panRef.current.y,
       };
       activeDragRef.current = null;
+      isInteractingRef.current = true;
+      setIsInteracting(true);
+      setDraggingNodeId(null);
       setIsPanningCursor(false);
     };
 
@@ -412,8 +522,9 @@ export function MindMapScreen({
         };
         zoomRef.current = nextZoom;
         panRef.current = nextPan;
-        setZoom(nextZoom);
-        setPan(nextPan);
+        pendingFrameRef.current.zoom = nextZoom;
+        pendingFrameRef.current.pan = nextPan;
+        scheduleFrameCommit();
         return;
       }
 
@@ -423,9 +534,16 @@ export function MindMapScreen({
       const dx = e.clientX - drag.startClientX;
       const dy = e.clientY - drag.startClientY;
 
-      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+      if (!drag.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
         drag.moved = true;
+        isInteractingRef.current = true;
+        setIsInteracting(true);
+        if (drag.mode === 'NODE') {
+          setDraggingNodeId(drag.nodeId);
+        }
       }
+
+      if (!drag.moved) return;
 
       if (drag.mode === 'PAN') {
         const nextPan = {
@@ -433,17 +551,44 @@ export function MindMapScreen({
           y: drag.origPanY + dy,
         };
         panRef.current = nextPan;
-        setPan(nextPan);
-      } else if (drag.mode === 'NODE') {
+        pendingFrameRef.current.pan = nextPan;
+        scheduleFrameCommit();
+      } else if (drag.mode === 'NODE' && !isNavigateModeRef.current) {
         const z = zoomRef.current || 1;
-        setNodeOffsets((prev) => ({
-          ...prev,
-          [drag.nodeId]: {
-            dx: drag.origDx + dx / z,
-            dy: drag.origDy + dy / z,
-          },
-        }));
+        pendingFrameRef.current.nodeOffset = {
+          nodeId: drag.nodeId,
+          dx: drag.origDx + dx / z,
+          dy: drag.origDy + dy / z,
+        };
+        scheduleFrameCommit();
       }
+    };
+
+    const flushAndEndInteraction = () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      const pending = pendingFrameRef.current;
+      pendingFrameRef.current = {};
+      if (pending.zoom !== undefined) setZoom(pending.zoom);
+      if (pending.pan !== undefined) setPan(pending.pan);
+      if (pending.nodeOffset !== undefined) {
+        const { nodeId, dx, dy } = pending.nodeOffset;
+        const nextOffsets = {
+          ...nodeOffsetsRef.current,
+          [nodeId]: { dx, dy },
+        };
+        nodeOffsetsRef.current = nextOffsets;
+        setNodeOffsets(nextOffsets);
+        saveOffsetsToStorage(nextOffsets);
+      } else {
+        saveOffsetsToStorage(nodeOffsetsRef.current);
+      }
+      isInteractingRef.current = false;
+      setIsInteracting(false);
+      setDraggingNodeId(null);
+      setIsPanningCursor(false);
     };
 
     const onPointerUpOrCancel = (e: PointerEvent) => {
@@ -466,6 +611,7 @@ export function MindMapScreen({
             };
           } else {
             activeDragRef.current = null;
+            flushAndEndInteraction();
           }
         }
         return;
@@ -475,7 +621,14 @@ export function MindMapScreen({
       if (!drag || e.pointerId !== drag.pointerId) return;
 
       if (drag.mode === 'PAN' && !drag.moved && !isConnectModeRef.current) {
-        setSelectedNodeId(null);
+        if (drag.clickedNodeId) {
+          const clicked = nodeMapRef.current.get(drag.clickedNodeId);
+          if (clicked) {
+            nodeClickHandlerRef.current(clicked);
+          }
+        } else {
+          setSelectedNodeId(null);
+        }
       }
       if (drag.mode === 'NODE' && !drag.moved) {
         const clicked = nodeMapRef.current.get(drag.nodeId);
@@ -484,14 +637,14 @@ export function MindMapScreen({
         }
       }
       activeDragRef.current = null;
-      setIsPanningCursor(false);
+      flushAndEndInteraction();
     };
 
     const onWindowBlur = () => {
       activePointersRef.current.clear();
       pinchStateRef.current = null;
       activeDragRef.current = null;
-      setIsPanningCursor(false);
+      flushAndEndInteraction();
     };
 
     window.addEventListener('pointermove', onPointerMove);
@@ -499,12 +652,15 @@ export function MindMapScreen({
     window.addEventListener('pointercancel', onPointerUpOrCancel);
     window.addEventListener('blur', onWindowBlur);
     return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUpOrCancel);
       window.removeEventListener('pointercancel', onPointerUpOrCancel);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, []);
+  }, [scheduleFrameCommit]);
 
   // Non-passive wheel listener for smooth mouse-wheel & trackpad pinch zoom toward cursor
   useEffect(() => {
@@ -536,13 +692,14 @@ export function MindMapScreen({
       };
       zoomRef.current = nextZoom;
       panRef.current = nextPan;
-      setZoom(nextZoom);
-      setPan(nextPan);
+      pendingFrameRef.current.zoom = nextZoom;
+      pendingFrameRef.current.pan = nextPan;
+      scheduleFrameCommit();
     };
 
     vp.addEventListener('wheel', onWheel, { passive: false });
     return () => vp.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [scheduleFrameCommit]);
 
   // Track cursor in graph coordinates while Connect Mode has a selected source node
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -579,6 +736,9 @@ export function MindMapScreen({
         startPanY: panRef.current.y,
       };
       activeDragRef.current = null;
+      isInteractingRef.current = true;
+      setIsInteracting(true);
+      setDraggingNodeId(null);
       setIsPanningCursor(false);
     }
   };
@@ -593,8 +753,8 @@ export function MindMapScreen({
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      origPanX: pan.x,
-      origPanY: pan.y,
+      origPanX: panRef.current.x,
+      origPanY: panRef.current.y,
       moved: false,
     };
     setIsPanningCursor(true);
@@ -615,6 +775,22 @@ export function MindMapScreen({
       return;
     }
 
+    // If Navigation Mode is active, lock all notes & folders in place and pan the map instead
+    if (isNavigateMode) {
+      activeDragRef.current = {
+        mode: 'PAN',
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origPanX: panRef.current.x,
+        origPanY: panRef.current.y,
+        clickedNodeId: node.id,
+        moved: false,
+      };
+      setIsPanningCursor(true);
+      return;
+    }
+
     const currentOff = nodeOffsets[node.id] || { dx: 0, dy: 0 };
     setSelectedNodeId(node.id);
     setSubItemInput('');
@@ -629,6 +805,55 @@ export function MindMapScreen({
       moved: false,
     };
   };
+
+  const toggleNavigateMode = useCallback(() => {
+    const next = !isNavigateModeRef.current;
+    isNavigateModeRef.current = next;
+    setIsNavigateMode(next);
+    if (next) {
+      setIsConnectMode(false);
+      setConnectSourceNoteId(null);
+      setCursorGraphPos(null);
+      emitToast('Navigation mode enabled: notes & folders locked in place');
+    } else {
+      emitToast('Navigation mode off: nodes can be dragged freely');
+    }
+  }, [emitToast]);
+
+  const handleRemoveNoteFromMap = useCallback(
+    (noteId: number) => {
+      const targetNodeId = `note_${noteId}`;
+      const toRemove = new Set<string>([targetNodeId]);
+      nodes.forEach((n) => {
+        if (n.kind === 'SUBITEM' && n.noteId === noteId) {
+          toRemove.add(n.id);
+        }
+      });
+      setRemovingNodeIds(toRemove);
+      setSelectedNodeId(null);
+
+      if (removeTimerRef.current !== null) {
+        window.clearTimeout(removeTimerRef.current);
+      }
+      removeTimerRef.current = window.setTimeout(() => {
+        removeTimerRef.current = null;
+        moveNoteToTrash(noteId);
+        setNodeOffsets((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          toRemove.forEach((id) => {
+            if (id in next) {
+              delete next[id];
+              changed = true;
+            }
+          });
+          return changed ? next : prev;
+        });
+        setRemovingNodeIds(new Set());
+      }, 175);
+    },
+    [nodes, moveNoteToTrash]
+  );
 
   const toggleCollapseNode = (nodeId: string) => {
     setCollapsedIds((prev) => {
@@ -856,18 +1081,38 @@ export function MindMapScreen({
             <span>{direction === 'TREE_RIGHT' ? 'Tree' : 'Radial'}</span>
           </button>
 
+          {/* Navigation / Lock Mode toggle */}
+          <button
+            type="button"
+            onClick={toggleNavigateMode}
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+              isNavigateMode
+                ? 'border-emerald-500 bg-emerald-500 text-white shadow-xs'
+                : 'border-[#E0D7F4] dark:border-[#362F4A] text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835]'
+            }`}
+            title="Navigation mode: pan & zoom freely while locking notes and folders in place"
+          >
+            {isNavigateMode ? (
+              <Lock className="h-3.5 w-3.5" />
+            ) : (
+              <Hand className="h-3.5 w-3.5 text-[#7C4DFF]" />
+            )}
+            <span>{isNavigateMode ? 'Navigate On' : 'Navigate'}</span>
+          </button>
+
           {/* Connect / Link Mode toggle */}
           <button
             type="button"
             onClick={() => {
-              setIsConnectMode((prev) => {
-                const next = !prev;
-                if (!next) {
-                  setConnectSourceNoteId(null);
-                  setCursorGraphPos(null);
-                }
-                return next;
-              });
+              const next = !isConnectModeRef.current;
+              setIsConnectMode(next);
+              if (next) {
+                isNavigateModeRef.current = false;
+                setIsNavigateMode(false);
+              } else {
+                setConnectSourceNoteId(null);
+                setCursorGraphPos(null);
+              }
             }}
             className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
               isConnectMode
@@ -958,21 +1203,17 @@ export function MindMapScreen({
           }`}
           style={{
             touchAction: 'none',
-            backgroundImage: useDarkCanvas
-              ? 'linear-gradient(to right, rgba(148, 163, 184, 0.065) 1px, transparent 1px), linear-gradient(to bottom, rgba(148, 163, 184, 0.065) 1px, transparent 1px)'
-              : 'linear-gradient(to right, rgba(103, 58, 183, 0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(103, 58, 183, 0.06) 1px, transparent 1px)',
-            backgroundSize: `${Math.round(28 * zoom)}px ${Math.round(28 * zoom)}px`,
-            backgroundPosition: `${Math.round(pan.x)}px ${Math.round(pan.y)}px`,
           }}
         >
           {hasAnyData && (
             <div
               className="pointer-events-none absolute left-1/2 top-1/2 origin-top-left"
               style={{
-                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                willChange: isInteracting ? 'transform' : 'auto',
               }}
             >
-              {/* SVG Edges Layer */}
+              {/* GPU-Composited Blueprint Grid + SVG Edges Layer */}
               <svg
                 className="overflow-visible"
                 width="1"
@@ -980,20 +1221,41 @@ export function MindMapScreen({
                 style={{ position: 'absolute', left: 0, top: 0 }}
               >
                 <defs>
-                  <filter id="ls-edge-glow" x="-20%" y="-20%" width="140%" height="140%">
-                    <feGaussianBlur stdDeviation="2.5" result="blur" />
-                    <feMerge>
-                      <feMergeNode in="blur" />
-                      <feMergeNode in="SourceGraphic" />
-                    </feMerge>
-                  </filter>
+                  <pattern
+                    id="ls-blueprint-grid"
+                    width="28"
+                    height="28"
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <path
+                      d="M 28 0 L 0 0 0 28"
+                      fill="none"
+                      stroke={
+                        useDarkCanvas
+                          ? 'rgba(148, 163, 184, 0.065)'
+                          : 'rgba(103, 58, 183, 0.065)'
+                      }
+                      strokeWidth="1"
+                    />
+                  </pattern>
                 </defs>
+
+                <rect
+                  x="-5000"
+                  y="-5000"
+                  width="10000"
+                  height="10000"
+                  fill="url(#ls-blueprint-grid)"
+                  pointerEvents="none"
+                />
 
                 {baseGraph.edges.map((edge) => {
                   const from = nodeMap.get(edge.fromId);
                   const to = nodeMap.get(edge.toId);
                   if (!from || !to) return null;
 
+                  const isRemovingEdge =
+                    removingNodeIds.has(edge.fromId) || removingNodeIds.has(edge.toId);
                   const isHighlighted =
                     !connectedIds ||
                     (connectedIds.has(edge.fromId) && connectedIds.has(edge.toId));
@@ -1015,7 +1277,7 @@ export function MindMapScreen({
                         stroke={edge.isExplicitLink ? '#38BDF8' : edge.color}
                         strokeWidth={isHighlighted ? 2.2 : 1.4}
                         strokeDasharray={edge.isExplicitLink ? '7 4' : '5 5'}
-                        opacity={isHighlighted ? 0.85 : 0.25}
+                        opacity={isRemovingEdge ? 0 : isHighlighted ? 0.85 : 0.25}
                       />
                     );
                   }
@@ -1036,9 +1298,8 @@ export function MindMapScreen({
                       d={path}
                       fill="none"
                       stroke={edge.color}
-                      strokeWidth={isHighlighted ? 2.4 : 1.6}
-                      opacity={isHighlighted ? 0.88 : 0.22}
-                      filter={isHighlighted && useDarkCanvas ? 'url(#ls-edge-glow)' : undefined}
+                      strokeWidth={isHighlighted ? 2.6 : 1.6}
+                      opacity={isRemovingEdge ? 0 : isHighlighted ? 0.9 : 0.24}
                     />
                   );
                 })}
@@ -1057,9 +1318,11 @@ export function MindMapScreen({
                 )}
               </svg>
 
-              {/* HTML Interactive Nodes Layer */}
+              {/* HTML Interactive Nodes Layer (GPU-composited translate3d for smooth drag & reflow) */}
               {nodes.map((node) => {
                 const isSelected = selectedNodeId === node.id;
+                const isDraggingThis = draggingNodeId === node.id;
+                const isRemovingThis = removingNodeIds.has(node.id);
                 const isConnectSource =
                   isConnectMode &&
                   connectSourceNoteId !== null &&
@@ -1083,6 +1346,14 @@ export function MindMapScreen({
                 const isNote = node.kind === 'NOTE';
                 const isSubitem = node.kind === 'SUBITEM';
 
+                const tx = node.x - node.width / 2;
+                const ty = node.y - node.height / 2;
+                const scaleSuffix = isRemovingThis
+                  ? ' scale(0.84)'
+                  : isDraggingThis
+                  ? ' scale(1.03)'
+                  : '';
+
                 return (
                   <div
                     key={node.id}
@@ -1097,8 +1368,14 @@ export function MindMapScreen({
                       }
                     }}
                     style={{
-                      left: `${node.x - node.width / 2}px`,
-                      top: `${node.y - node.height / 2}px`,
+                      left: 0,
+                      top: 0,
+                      transform: `translate3d(${tx}px, ${ty}px, 0)${scaleSuffix}`,
+                      transition: isInteracting
+                        ? 'none'
+                        : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease',
+                      willChange: isDraggingThis || isInteracting ? 'transform' : 'auto',
+                      zIndex: isDraggingThis ? 30 : isSelected ? 20 : 1,
                       width: `${node.width}px`,
                       height: `${node.height}px`,
                       borderColor: isConnectSource
@@ -1115,20 +1392,24 @@ export function MindMapScreen({
                         : useDarkCanvas
                         ? '#151C2B'
                         : '#FFFFFF',
-                      boxShadow: isConnectSource
-                        ? '0 0 0 3px #38BDF8, 0 0 24px rgba(56, 189, 248, 0.5)'
+                      boxShadow: isDraggingThis
+                        ? `0 10px 28px rgba(0, 0, 0, 0.38), 0 0 0 2px ${node.color}`
+                        : isConnectSource
+                        ? '0 0 0 3px #38BDF8, 0 0 18px rgba(56, 189, 248, 0.45)'
                         : isRoot
-                        ? `0 0 32px ${useDarkCanvas ? 'rgba(147, 197, 253, 0.35)' : 'rgba(124, 77, 255, 0.25)'}`
+                        ? `0 0 20px ${useDarkCanvas ? 'rgba(147, 197, 253, 0.25)' : 'rgba(124, 77, 255, 0.2)'}`
                         : isSelected
-                        ? `0 0 0 2px ${node.color}, 0 0 20px ${node.color}55`
+                        ? `0 0 0 2px ${node.color}, 0 0 14px ${node.color}44`
                         : useDarkCanvas
-                        ? `0 0 16px ${node.color}22`
+                        ? `0 2px 10px rgba(0, 0, 0, 0.28)`
                         : '0 2px 8px rgba(28, 24, 51, 0.08)',
-                      opacity: isDimmed ? 0.28 : 1,
+                      opacity: isRemovingThis ? 0 : isDimmed ? 0.28 : 1,
                     }}
-                    className={`group pointer-events-auto touch-none absolute flex items-center justify-center transition-opacity duration-150 ${
+                    className={`group pointer-events-auto touch-none absolute flex items-center justify-center ${
                       isConnectMode
                         ? 'cursor-crosshair'
+                        : isNavigateMode
+                        ? 'cursor-grab active:cursor-grabbing'
                         : 'cursor-grab active:cursor-grabbing'
                     } ${
                       isRoot
@@ -1382,6 +1663,24 @@ export function MindMapScreen({
               >
                 {collapsedIds.size > 0 ? 'Expand All' : 'Collapse'}
               </button>
+              <div className="mx-1 h-4 w-px bg-current opacity-15" />
+              <button
+                type="button"
+                onClick={toggleNavigateMode}
+                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold transition-colors ${
+                  isNavigateMode
+                    ? 'bg-emerald-500 text-white'
+                    : 'hover:bg-white/10'
+                }`}
+                title="Lock notes & folders in place while navigating"
+              >
+                {isNavigateMode ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <Hand className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">{isNavigateMode ? 'Locked' : 'Nav'}</span>
+              </button>
               {hasCustomOffsets && (
                 <button
                   type="button"
@@ -1567,10 +1866,7 @@ export function MindMapScreen({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        moveNoteToTrash(selectedNote.id);
-                        setSelectedNodeId(null);
-                      }}
+                      onClick={() => handleRemoveNoteFromMap(selectedNote.id)}
                       className={`rounded-xl border p-2 text-red-400 ${
                         useDarkCanvas
                           ? 'border-[#334155] hover:bg-red-950/50'

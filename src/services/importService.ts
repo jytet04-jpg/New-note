@@ -4,6 +4,7 @@ export interface ParsedImportBundle {
   notes: Partial<Note>[];
   notebooks: Partial<Notebook>[];
   tags: Partial<Tag>[];
+  privateSafePasscode?: string;
 }
 
 export function parseContentToImportBundle(
@@ -314,6 +315,12 @@ export function parseJsonBundle(
         });
       }
 
+      const privateSafePasscode =
+        typeof record.privateSafePasscode === 'string' &&
+        record.privateSafePasscode.trim().length > 0
+          ? record.privateSafePasscode.trim()
+          : undefined;
+
       if (Array.isArray(record.notes)) {
         const notes = record.notes
           .filter((item) => item && typeof item === 'object')
@@ -324,13 +331,14 @@ export function parseJsonBundle(
               notebookNameById
             )
           );
-        return { notes, notebooks, tags };
+        return { notes, notebooks, tags, privateSafePasscode };
       }
 
       return {
         notes: [parseSingleJsonNote(record, targetNotebookName, notebookNameById)],
         notebooks,
         tags,
+        privateSafePasscode,
       };
     }
     return { notes: [], notebooks: [], tags: [] };
@@ -417,6 +425,9 @@ function parseSingleJsonNote(
     isFavorite: Boolean(obj.isFavorite),
     isArchived: Boolean(obj.isArchived),
     isPrivate: Boolean(obj.isPrivate),
+    isInTrash: Boolean(obj.isInTrash),
+    trashedTimestamp:
+      typeof obj.trashedTimestamp === 'number' ? obj.trashedTimestamp : 0,
     linkedNoteIds,
     createdTimestamp:
       typeof obj.createdTimestamp === 'number' ? obj.createdTimestamp : now,

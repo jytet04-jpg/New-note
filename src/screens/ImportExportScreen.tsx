@@ -1,10 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   FileUp,
   FolderInput,
   HardDriveUpload,
+  Lock,
   Menu,
   ShieldCheck,
   Upload,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { ExportModal } from '../components/ExportModal';
+import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
 import { executeExport } from '../services/exportService';
 import { buildMigrationSampleMarkdown, parseContentToNotes } from '../services/importService';
 import { Note } from '../types/models';
@@ -38,6 +40,7 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     rawNotes,
     archivedNotes,
     privateNotes,
+    trashNotes,
     isPrivateSafeUnlocked,
     allNotebooks,
     allTags,
@@ -45,6 +48,9 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     importFiles,
     importLocalNotes,
     restoreFullBackupJson,
+    unlockPrivateSafe,
+    setPrivateSafePasscode,
+    registerBackHandler,
     emitToast,
   } = useNotes();
 
@@ -52,6 +58,10 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
   const [isImportingFiles, setIsImportingFiles] = useState(false);
   const [isCreatingBackup, setIsCreatingBackup] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [includePrivateInBackup, setIncludePrivateInBackup] = useState(true);
+  const [includeTrashInBackup, setIncludeTrashInBackup] = useState(true);
+  const [showBackupAuthDialog, setShowBackupAuthDialog] = useState(false);
+  const [showCenterAuthDialog, setShowCenterAuthDialog] = useState(false);
 
   const exportableNotes = React.useMemo(
     () => [
@@ -72,6 +82,34 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
   const accent = settings.accentColorHex || '#7C4DFF';
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showBackupAuthDialog) {
+        setShowBackupAuthDialog(false);
+        return true;
+      }
+      if (showCenterAuthDialog) {
+        setShowCenterAuthDialog(false);
+        return true;
+      }
+      if (showExportModal) {
+        setShowExportModal(false);
+        return true;
+      }
+      if (showWizard) {
+        setShowWizard(false);
+        return true;
+      }
+      return false;
+    });
+  }, [
+    registerBackHandler,
+    showBackupAuthDialog,
+    showCenterAuthDialog,
+    showExportModal,
+    showWizard,
+  ]);
 
   const handleMultiFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -100,18 +138,33 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     }
   };
 
-  const handleFullJsonBackup = async () => {
-    if (exportableNotes.length === 0 && allNotebooks.length === 0) {
+  const runFullJsonBackup = async (privateUnlockedNow: boolean) => {
+    const canIncludePrivate = includePrivateInBackup && privateUnlockedNow;
+    const includedTrash = includeTrashInBackup
+      ? trashNotes.filter((n) => !n.isPrivate || canIncludePrivate)
+      : [];
+    const backupNotes: Note[] = [
+      ...rawNotes,
+      ...archivedNotes,
+      ...(canIncludePrivate ? privateNotes : []),
+      ...includedTrash,
+    ];
+
+    if (backupNotes.length === 0 && allNotebooks.length === 0) {
       emitToast('No notes or folders to back up yet.');
       return;
     }
+
     setIsCreatingBackup(true);
     try {
       const datePart = new Date().toISOString().slice(0, 10);
       const res = await executeExport({
-        notes: exportableNotes,
+        notes: backupNotes,
         notebooks: allNotebooks,
         tags: allTags,
+        privateSafePasscode: canIncludePrivate
+          ? settings.privateSafePasscode || undefined
+          : undefined,
         forceBundle: true,
         format: 'JSON',
         filename: `InkPad_Full_Backup_${datePart}`,
@@ -129,6 +182,23 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     } finally {
       setIsCreatingBackup(false);
     }
+  };
+
+  const handleFullJsonBackup = async () => {
+    const hasLockedPrivateNotes =
+      privateNotes.length > 0 || trashNotes.some((n) => n.isPrivate);
+    if (
+      includePrivateInBackup &&
+      hasLockedPrivateNotes &&
+      !isPrivateSafeUnlocked &&
+      settings.privateSafePasscode
+    ) {
+      setShowBackupAuthDialog(true);
+      return;
+    }
+    await runFullJsonBackup(
+      isPrivateSafeUnlocked || !settings.privateSafePasscode
+    );
   };
 
   const handleScanPreview = () => {
@@ -249,6 +319,19 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
                   <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
                     Export single or multiple notes as PDF, Markdown, HTML, TXT, JSON, or bundled ZIP archives ({exportableNotes.length} note{exportableNotes.length === 1 ? '' : 's'}).
                   </p>
+                  {privateNotes.length > 0 && !isPrivateSafeUnlocked && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCenterAuthDialog(true)}
+                      className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-[#7C4DFF] hover:underline"
+                    >
+                      <Lock className="h-3 w-3" />
+                      <span>
+                        Unlock PrivateSafe to include {privateNotes.length} private note
+                        {privateNotes.length === 1 ? '' : 's'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -265,7 +348,7 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
 
           {/* Full JSON Backup & Restore */}
           <section className="rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
               <div className="flex items-start gap-3">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EDE7F6] dark:bg-[#282046] text-[#7C4DFF]">
                   <HardDriveUpload className="h-5 w-5" />
@@ -275,8 +358,31 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
                     Full JSON Backup & Restore
                   </h2>
                   <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
-                    Create a full `.json` backup or restore an exported backup while preserving all folders, categories, tags, and note properties.
+                    Create a full `.json` backup or restore an exported backup while preserving folders, categories, tags, private notes, and trash items.
                   </p>
+
+                  <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-[#4A4458] dark:text-[#C8C0DD]">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includePrivateInBackup}
+                        onChange={(e) => setIncludePrivateInBackup(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[#7C4DFF]"
+                      />
+                      <span>
+                        Include PrivateSafe ({privateNotes.length})
+                      </span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeTrashInBackup}
+                        onChange={(e) => setIncludeTrashInBackup(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[#7C4DFF]"
+                      />
+                      <span>Include Trash ({trashNotes.length})</span>
+                    </label>
+                  </div>
                 </div>
               </div>
 
@@ -451,6 +557,46 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
             </div>
           </div>
         </div>
+      )}
+
+      {showBackupAuthDialog && (
+        <PrivateSafeAuthDialog
+          isSetPasscodeMode={!settings.privateSafePasscode}
+          onConfirm={(pin) => {
+            if (!settings.privateSafePasscode) {
+              setPrivateSafePasscode(pin);
+              setShowBackupAuthDialog(false);
+              void runFullJsonBackup(true);
+              return true;
+            }
+            const ok = unlockPrivateSafe(pin);
+            if (ok) {
+              setShowBackupAuthDialog(false);
+              void runFullJsonBackup(true);
+            }
+            return ok;
+          }}
+          onDismiss={() => setShowBackupAuthDialog(false)}
+        />
+      )}
+
+      {showCenterAuthDialog && (
+        <PrivateSafeAuthDialog
+          isSetPasscodeMode={!settings.privateSafePasscode}
+          onConfirm={(pin) => {
+            if (!settings.privateSafePasscode) {
+              setPrivateSafePasscode(pin);
+              setShowCenterAuthDialog(false);
+              return true;
+            }
+            const ok = unlockPrivateSafe(pin);
+            if (ok) {
+              setShowCenterAuthDialog(false);
+            }
+            return ok;
+          }}
+          onDismiss={() => setShowCenterAuthDialog(false)}
+        />
       )}
     </div>
   );

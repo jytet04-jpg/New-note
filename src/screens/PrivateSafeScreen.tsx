@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Lock, LockOpen, Menu, Shield } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { Note } from '../types/models';
@@ -34,10 +34,21 @@ export function PrivateSafeScreen({
     moveNoteToTrash,
     saveNote,
     toggleArchiveNote,
+    registerBackHandler,
     emitToast,
   } = useNotes();
 
   const [showAuthDialog, setShowAuthDialog] = useState(false);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showAuthDialog) {
+        setShowAuthDialog(false);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, showAuthDialog]);
 
   const hasPasscode = Boolean(settings.privateSafePasscode);
   const accent = settings.accentColorHex || '#7C4DFF';

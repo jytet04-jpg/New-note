@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
-import { AlertTriangle, Menu, RotateCcw, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, Lock, Menu, RotateCcw, Trash2 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { NOTE_TYPE_LABELS } from '../constants/theme';
+import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
 
 interface TrashScreenProps {
   onOpenDrawer: () => void;
@@ -11,17 +12,43 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
   const {
     trashNotes,
     settings,
+    isPrivateSafeUnlocked,
+    unlockPrivateSafe,
+    setPrivateSafePasscode,
     restoreNoteFromTrash,
     deleteNotePermanently,
     emptyTrash,
+    registerBackHandler,
   } = useNotes();
 
   const [confirmEmptyOpen, setConfirmEmptyOpen] = useState(false);
   const [notePendingPermanentDelete, setNotePendingPermanentDelete] = useState<number | null>(
     null
   );
+  const [pendingUnlockRestoreId, setPendingUnlockRestoreId] = useState<number | null>(null);
+  const [showAuthDialog, setShowAuthDialog] = useState(false);
 
   const retentionDays = settings.trashRetentionDays || 30;
+  const hasPasscode = Boolean(settings.privateSafePasscode);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showAuthDialog) {
+        setShowAuthDialog(false);
+        setPendingUnlockRestoreId(null);
+        return true;
+      }
+      if (notePendingPermanentDelete !== null) {
+        setNotePendingPermanentDelete(null);
+        return true;
+      }
+      if (confirmEmptyOpen) {
+        setConfirmEmptyOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, showAuthDialog, notePendingPermanentDelete, confirmEmptyOpen]);
 
   const formatDate = (ts: number) => {
     if (!ts) return 'Unknown';
@@ -86,7 +113,9 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
             </div>
           ) : (
             <div className="space-y-3">
-              {trashNotes.map((note) => (
+              {trashNotes.map((note) => {
+                const isPrivateLocked = note.isPrivate && !isPrivateSafeUnlocked;
+                return (
                 <div
                   key={note.id}
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-4"
@@ -104,25 +133,49 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
                           <span className="truncate">{note.notebookName}</span>
                         </>
                       )}
+                      {note.isPrivate && (
+                        <>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-1 font-semibold text-[#7C4DFF]">
+                            <Lock className="h-3 w-3" />
+                            Private
+                          </span>
+                        </>
+                      )}
                     </div>
                     <h3 className="font-display text-base font-bold truncate text-[#1C1833] dark:text-[#F0EBF9]">
-                      {note.title || 'Untitled Note'}
+                      {isPrivateLocked
+                        ? 'Private Note (Locked)'
+                        : note.title || 'Untitled Note'}
                     </h3>
-                    {note.content && (
-                      <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD] line-clamp-2">
-                        {note.content}
+                    {isPrivateLocked ? (
+                      <p className="mt-1 text-sm italic text-[#4A4458] dark:text-[#C8C0DD]">
+                        Protected by PrivateSafe PIN. Unlock to preview or restore.
                       </p>
+                    ) : (
+                      note.content && (
+                        <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD] line-clamp-2">
+                          {note.content}
+                        </p>
+                      )
                     )}
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => restoreNoteFromTrash(note.id)}
+                      onClick={() => {
+                        if (isPrivateLocked && hasPasscode) {
+                          setPendingUnlockRestoreId(note.id);
+                          setShowAuthDialog(true);
+                          return;
+                        }
+                        restoreNoteFromTrash(note.id);
+                      }}
                       className="flex items-center gap-1.5 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] px-3 py-2 text-xs font-semibold text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835] transition-colors"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[#7C4DFF]" />
-                      <span>Restore</span>
+                      <span>{isPrivateLocked && hasPasscode ? 'Unlock & Restore' : 'Restore'}</span>
                     </button>
                     <button
                       type="button"
@@ -134,7 +187,8 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -211,6 +265,36 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
             </div>
           </div>
         </div>
+      )}
+
+      {showAuthDialog && (
+        <PrivateSafeAuthDialog
+          isSetPasscodeMode={!hasPasscode}
+          onConfirm={(pin) => {
+            if (!hasPasscode) {
+              setPrivateSafePasscode(pin);
+              setShowAuthDialog(false);
+              if (pendingUnlockRestoreId !== null) {
+                restoreNoteFromTrash(pendingUnlockRestoreId);
+                setPendingUnlockRestoreId(null);
+              }
+              return true;
+            }
+            const ok = unlockPrivateSafe(pin);
+            if (ok) {
+              setShowAuthDialog(false);
+              if (pendingUnlockRestoreId !== null) {
+                restoreNoteFromTrash(pendingUnlockRestoreId);
+                setPendingUnlockRestoreId(null);
+              }
+            }
+            return ok;
+          }}
+          onDismiss={() => {
+            setShowAuthDialog(false);
+            setPendingUnlockRestoreId(null);
+          }}
+        />
       )}
     </div>
   );

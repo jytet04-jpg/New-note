@@ -7,6 +7,7 @@ export interface ExportOptions {
   notes: Note[];
   notebooks?: Notebook[];
   tags?: Tag[];
+  privateSafePasscode?: string;
   forceBundle?: boolean;
   format: ExportFormat;
   filename: string;
@@ -204,7 +205,8 @@ function buildJsonPayload(
   notes: Note[],
   notebooks?: Notebook[],
   tags?: Tag[],
-  forceBundle = false
+  forceBundle = false,
+  privateSafePasscode?: string
 ): unknown {
   if (notes.length === 1 && !forceBundle) {
     return notes[0];
@@ -240,6 +242,7 @@ function buildJsonPayload(
     app: 'InkPad',
     version: 2,
     exportedAt: Date.now(),
+    ...(privateSafePasscode ? { privateSafePasscode } : {}),
     notebooks: includedNotebooks,
     tags: includedTags,
     notes,
@@ -470,6 +473,7 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
     notes,
     notebooks,
     tags,
+    privateSafePasscode,
     forceBundle = false,
     format,
     filename,
@@ -486,7 +490,7 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
   let blob: Blob;
 
   if (format === 'JSON') {
-    const payload = buildJsonPayload(notes, notebooks, tags, forceBundle);
+    const payload = buildJsonPayload(notes, notebooks, tags, forceBundle, privateSafePasscode);
     blob = new Blob([JSON.stringify(payload, null, 2)], { type: mimeType });
   } else if (format === 'TXT') {
     const text = buildPlainText(notes, includeHeader, includeMetadata);

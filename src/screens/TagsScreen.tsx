@@ -9,8 +9,16 @@ interface TagsScreenProps {
 }
 
 export function TagsScreen({ onTagClick, onOpenDrawer }: TagsScreenProps) {
-  const { allTags, rawNotes, settings, setTagFilter, createTag, deleteTag, deleteTags } =
-    useNotes();
+  const {
+    allTags,
+    rawNotes,
+    settings,
+    setTagFilter,
+    createTag,
+    deleteTag,
+    deleteTags,
+    registerBackHandler,
+  } = useNotes();
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [tagName, setTagName] = useState('');
   const [tagColor, setTagColor] = useState<string>(TAG_COLORS[0]);
@@ -57,6 +65,21 @@ export function TagsScreen({ onTagClick, onOpenDrawer }: TagsScreenProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isSelectionMode]);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showCreateDialog) {
+        setShowCreateDialog(false);
+        return true;
+      }
+      if (isSelectionMode) {
+        setIsSelectionMode(false);
+        setSelectedTagIds([]);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, showCreateDialog, isSelectionMode]);
 
   const accent = settings.accentColorHex || '#7C4DFF';
 

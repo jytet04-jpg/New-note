@@ -29,6 +29,7 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
     moveNotebookUp,
     moveNotebookDown,
     deleteNotebooksWithAction,
+    registerBackHandler,
   } = useNotes();
 
   const [showCreateDialog, setShowCreateDialog] = useState(false);
@@ -98,6 +99,35 @@ export function ManageNotebooksScreen({ onBack }: ManageNotebooksScreenProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isSelectionMode, deletingNotebooks.length]);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showCreateDialog) {
+        setShowCreateDialog(false);
+        return true;
+      }
+      if (editingNotebook) {
+        setEditingNotebook(null);
+        return true;
+      }
+      if (deletingNotebooks.length > 0) {
+        setDeletingNotebooks([]);
+        return true;
+      }
+      if (isSelectionMode) {
+        setIsSelectionMode(false);
+        setSelectedNotebookIds([]);
+        return true;
+      }
+      return false;
+    });
+  }, [
+    registerBackHandler,
+    showCreateDialog,
+    editingNotebook,
+    deletingNotebooks.length,
+    isSelectionMode,
+  ]);
 
   const exitSelectionMode = () => {
     setIsSelectionMode(false);

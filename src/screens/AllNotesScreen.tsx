@@ -85,6 +85,7 @@ export function AllNotesScreen({
     saveNote,
     toggleArchiveNote,
     selectSection,
+    registerBackHandler,
     emitToast,
   } = useNotes();
 
@@ -116,6 +117,24 @@ export function AllNotesScreen({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isSelectionMode]);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showStatsDialog) {
+        setShowStatsDialog(false);
+        return true;
+      }
+      if (showCreateMenu) {
+        setShowCreateMenu(false);
+        return true;
+      }
+      if (selectedNoteIds.length > 0) {
+        setSelectedNoteIds([]);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, showStatsDialog, showCreateMenu, selectedNoteIds.length]);
 
   const handleStartSelection = (noteId: number) => {
     setShowCreateMenu(false);

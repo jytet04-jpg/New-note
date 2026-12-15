@@ -31,6 +31,7 @@ export function NotebooksScreen({
     createNotebook,
     deleteNotebook,
     deleteNotebooksWithAction,
+    registerBackHandler,
   } = useNotes();
 
   const [showCreateDialog, setShowCreateDialog] = useState(false);
@@ -92,6 +93,25 @@ export function NotebooksScreen({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isSelectionMode, showBatchDeleteModal]);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (showCreateDialog) {
+        setShowCreateDialog(false);
+        return true;
+      }
+      if (showBatchDeleteModal) {
+        setShowBatchDeleteModal(false);
+        return true;
+      }
+      if (isSelectionMode) {
+        setIsSelectionMode(false);
+        setSelectedNotebookIds([]);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, showCreateDialog, showBatchDeleteModal, isSelectionMode]);
 
   const accent = settings.accentColorHex || '#7C4DFF';
 
