@@ -281,10 +281,10 @@ export function buildMindMapGraph(params: {
           label: noteLabel,
           subtitle: note.notebookName,
           color: branchColor,
-          width: measureNodeWidth(noteLabel, 160, 340, {
-            extraRightWidth: subItems.length > 0 ? 30 : 12,
+          width: measureNodeWidth(noteLabel, 184, 360, {
+            extraRightWidth: subItems.length > 0 ? 64 : 44,
           }),
-          height: 38,
+          height: 42,
           level: 2,
           noteId: note.id,
           notebookId: note.notebookId,
@@ -355,10 +355,10 @@ export function buildMindMapGraph(params: {
             label: noteLabel,
             subtitle: 'Uncategorized',
             color: noteColor,
-            width: measureNodeWidth(noteLabel, 160, 340, {
-              extraRightWidth: subItems.length > 0 ? 30 : 12,
+            width: measureNodeWidth(noteLabel, 184, 360, {
+              extraRightWidth: subItems.length > 0 ? 64 : 44,
             }),
-            height: 38,
+            height: 42,
             level: 2,
             noteId: note.id,
             notebookId: null,
@@ -446,10 +446,10 @@ export function buildMindMapGraph(params: {
             label: noteLabel,
             subtitle: note.notebookName,
             color: noteColor,
-            width: measureNodeWidth(noteLabel, 160, 340, {
-              extraRightWidth: subItems.length > 0 ? 30 : 12,
+            width: measureNodeWidth(noteLabel, 184, 360, {
+              extraRightWidth: subItems.length > 0 ? 64 : 44,
             }),
-            height: 38,
+            height: 42,
             level: 2,
             noteId: note.id,
             notebookId: note.notebookId,
@@ -503,10 +503,10 @@ export function buildMindMapGraph(params: {
             label: noteLabel,
             subtitle: note.notebookName,
             color: noteColor,
-            width: measureNodeWidth(noteLabel, 160, 340, {
-              extraRightWidth: subItems.length > 0 ? 30 : 12,
+            width: measureNodeWidth(noteLabel, 184, 360, {
+              extraRightWidth: subItems.length > 0 ? 64 : 44,
             }),
-            height: 38,
+            height: 42,
             level: 2,
             noteId: note.id,
             notebookId: note.notebookId,
