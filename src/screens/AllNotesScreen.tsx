@@ -1,31 +1,20 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ArrowDownUp,
   BarChart3,
-  Bookmark,
   CheckSquare,
-  Code2,
   FilePlus2,
-  FileText,
   Grid2x2,
-  Image as ImageIcon,
-  Link2,
   List,
   Menu,
-  Mic,
   Network,
-  Paintbrush,
-  Paperclip,
   Plus,
-  ScanText,
   Search,
-  Table,
   Trash2,
   X,
 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { Note, NoteSortCriteria, NoteType } from '../types/models';
-import { NOTE_TYPE_LABELS } from '../constants/theme';
 import { NoteCard } from '../components/NoteCard';
 import { NoteStatisticsDialog } from '../components/NoteStatisticsDialog';
 
@@ -37,24 +26,6 @@ interface AllNotesScreenProps {
   onExportNote: (note: Note) => void;
   onViewHistory: (noteId: number) => void;
 }
-
-const CREATE_OPTIONS: {
-  type: NoteType;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  { type: 'TEXT', label: 'Text Note', icon: FileText },
-  { type: 'CHECKLIST', label: 'Checklist', icon: CheckSquare },
-  { type: 'SKETCH', label: 'Sketch / Drawing', icon: Paintbrush },
-  { type: 'SMART_CARD', label: 'Smart Card', icon: Bookmark },
-  { type: 'TABLE', label: 'Table Note', icon: Table },
-  { type: 'CODE', label: 'Code Snippet', icon: Code2 },
-  { type: 'LINK_BOOKMARK', label: 'Link Bookmark', icon: Link2 },
-  { type: 'PHOTO', label: 'Photo Note', icon: ImageIcon },
-  { type: 'AUDIO', label: 'Audio Note', icon: Mic },
-  { type: 'FILE', label: 'File Note', icon: Paperclip },
-  { type: 'DOCUMENT_SCAN', label: 'Document Scan', icon: ScanText },
-];
 
 export function AllNotesScreen({
   onNoteClick,
@@ -73,7 +44,6 @@ export function AllNotesScreen({
     updateSearchQuery,
     setNotebookFilter,
     setTagFilter,
-    setTypeFilter,
     setSortOrder,
     toggleViewMode,
     togglePinNote,
@@ -89,10 +59,8 @@ export function AllNotesScreen({
     emitToast,
   } = useNotes();
 
-  const [showCreateMenu, setShowCreateMenu] = useState(false);
   const [showStatsDialog, setShowStatsDialog] = useState(false);
   const [selectedNoteIds, setSelectedNoteIds] = useState<number[]>([]);
-  const createMenuRef = useRef<HTMLDivElement>(null);
 
   const isSelectionMode = selectedNoteIds.length > 0;
   const selectedIdSet = React.useMemo(() => new Set(selectedNoteIds), [selectedNoteIds]);
@@ -124,20 +92,15 @@ export function AllNotesScreen({
         setShowStatsDialog(false);
         return true;
       }
-      if (showCreateMenu) {
-        setShowCreateMenu(false);
-        return true;
-      }
       if (selectedNoteIds.length > 0) {
         setSelectedNoteIds([]);
         return true;
       }
       return false;
     });
-  }, [registerBackHandler, showStatsDialog, showCreateMenu, selectedNoteIds.length]);
+  }, [registerBackHandler, showStatsDialog, selectedNoteIds.length]);
 
   const handleStartSelection = (noteId: number) => {
-    setShowCreateMenu(false);
     setSelectedNoteIds((prev) => (prev.includes(noteId) ? prev : [...prev, noteId]));
   };
 
@@ -160,17 +123,6 @@ export function AllNotesScreen({
     moveNotesToTrash(selectedNoteIds);
     setSelectedNoteIds([]);
   };
-
-  useEffect(() => {
-    if (!showCreateMenu) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (createMenuRef.current && !createMenuRef.current.contains(e.target as Node)) {
-        setShowCreateMenu(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [showCreateMenu]);
 
   const accent = settings.accentColorHex || '#7C4DFF';
   const activeNotebook =
@@ -307,38 +259,16 @@ export function AllNotesScreen({
             </button>
           </div>
 
-          <div className="relative order-3 sm:order-4 shrink-0" ref={createMenuRef}>
+          <div className="order-3 sm:order-4 shrink-0">
             <button
               type="button"
-              onClick={() => setShowCreateMenu((v) => !v)}
+              onClick={() => onCreateNote('TEXT')}
               style={{ backgroundColor: accent }}
               className="flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs sm:px-4 sm:py-2.5 sm:text-sm font-semibold text-white shadow-sm hover:opacity-95 transition-opacity whitespace-nowrap"
             >
               <Plus className="h-4 w-4" />
               <span>New Note</span>
             </button>
-
-            {showCreateMenu && (
-              <div className="absolute right-0 top-11 sm:top-12 z-30 w-56 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#1E1835] py-1.5 shadow-xl text-sm text-[#1C1833] dark:text-[#F0EBF9]">
-                {CREATE_OPTIONS.map((opt) => {
-                  const Icon = opt.icon;
-                  return (
-                    <button
-                      key={opt.type}
-                      type="button"
-                      onClick={() => {
-                        setShowCreateMenu(false);
-                        onCreateNote(opt.type);
-                      }}
-                      className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F3EEF9] dark:hover:bg-[#282046]"
-                    >
-                      <Icon className="h-4 w-4 text-[#7C4DFF]" />
-                      <span>{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
           </div>
         </div>
         )}
@@ -376,22 +306,6 @@ export function AllNotesScreen({
               ))}
             </select>
           )}
-
-          <select
-            value={filterState.selectedType ?? ''}
-            onChange={(e) =>
-              setTypeFilter((e.target.value as NoteType) || null)
-            }
-            aria-label="Filter by note type"
-            className="max-w-full min-w-0 rounded-lg border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[#1C1833] dark:text-[#F0EBF9] focus:border-[#7C4DFF] focus:outline-none"
-          >
-            <option value="">All Types</option>
-            {(Object.keys(NOTE_TYPE_LABELS) as NoteType[]).map((t) => (
-              <option key={t} value={t}>
-                {NOTE_TYPE_LABELS[t]}
-              </option>
-            ))}
-          </select>
 
           <div className="ml-auto flex items-center gap-1.5">
             <select
@@ -461,7 +375,7 @@ export function AllNotesScreen({
                   filterState.selectedTag !== null ||
                   filterState.selectedType !== null
                 ? 'Try clearing your search or active filters to see all notes.'
-                : 'Create your first text note, checklist, sketch, or smart card in InkPad.'}
+                : 'Create your first text note in InkPad with photos, sketches, PDFs, tables, and more.'}
             </p>
             <button
               type="button"

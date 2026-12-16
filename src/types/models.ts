@@ -42,6 +42,21 @@ export interface TableData {
   cells: string[][];
 }
 
+export interface CodeBlock {
+  id: string;
+  language: string;
+  code: string;
+}
+
+export type NoteBlock =
+  | { id: string; kind: 'TEXT'; text: string }
+  | { id: string; kind: 'ATTACHMENT'; attachment: NoteAttachment }
+  | { id: string; kind: 'SKETCH'; dataUrl: string }
+  | { id: string; kind: 'TABLE'; table: TableData }
+  | { id: string; kind: 'CHECKLIST'; items: ChecklistItem[] }
+  | { id: string; kind: 'CODE'; language: string; code: string }
+  | { id: string; kind: 'LINK'; link: SmartCardMeta };
+
 export interface Note {
   id: number;
   title: string;
@@ -64,6 +79,8 @@ export interface Note {
   sketchPath: string | null;
   smartCardMetaJson: string | null;
   tableDataJson: string | null;
+  codeBlocksJson?: string | null;
+  blocksJson?: string | null;
   fontName: string | null;
   fontSizeSp: number | null;
   linkedNoteIds?: number[];

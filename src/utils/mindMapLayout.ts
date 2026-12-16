@@ -788,7 +788,7 @@ export function buildSampleMindMapData() {
         },
         {
           title: 'Data Analysis',
-          type: 'SMART_CARD' as NoteType,
+          type: 'LINK_BOOKMARK' as NoteType,
           tagsCsv: 'Analytics',
           content: '- User retention metrics\n- Search latency benchmarks',
         },

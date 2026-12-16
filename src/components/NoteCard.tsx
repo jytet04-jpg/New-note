@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { ChecklistItem, Note, TimeDisplayMode } from '../types/models';
 import {
+  getFirstSketchSrc,
   NOTE_COLORS_LIGHT,
   NOTE_TYPE_LABELS,
   resolveAccentForText,
@@ -494,15 +495,19 @@ export function NoteCard({
             {displayContent}
           </p>
 
-          {note.sketchPath && (!note.isPrivate || revealPrivateContent) && (
-            <div className="mt-2 h-12 overflow-hidden rounded-lg border border-black/10 dark:border-white/10 bg-white">
-              <img
-                src={note.sketchPath}
-                alt="Note sketch preview"
-                className="h-full w-full object-contain"
-              />
-            </div>
-          )}
+          {(() => {
+            const firstSketch = getFirstSketchSrc(note.sketchPath);
+            if (!firstSketch || (note.isPrivate && !revealPrivateContent)) return null;
+            return (
+              <div className="mt-2 h-12 overflow-hidden rounded-lg border border-black/10 dark:border-white/10 bg-white">
+                <img
+                  src={firstSketch}
+                  alt="Note sketch preview"
+                  className="h-full w-full object-contain"
+                />
+              </div>
+            );
+          })()}
 
           {checklistStats.total > 0 && (
             <div

@@ -215,3 +215,31 @@ export const NOTE_TYPE_LABELS: Record<NoteType, string> = {
   TABLE: 'Table Note',
   DOCUMENT_SCAN: 'Document Scan',
 };
+
+export function parseSketchList(sketchPath?: string | null): string[] {
+  if (!sketchPath || !sketchPath.trim()) return [];
+  const trimmed = sketchPath.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+      }
+    } catch {
+      // Fallback to single string
+    }
+  }
+  return [trimmed];
+}
+
+export function getFirstSketchSrc(sketchPath?: string | null): string | null {
+  const list = parseSketchList(sketchPath);
+  return list.length > 0 ? list[0] : null;
+}
+
+export function serializeSketchList(sketches: string[]): string | null {
+  const clean = sketches.filter((s) => typeof s === 'string' && s.trim().length > 0);
+  if (clean.length === 0) return null;
+  if (clean.length === 1) return clean[0];
+  return JSON.stringify(clean);
+}

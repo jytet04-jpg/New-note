@@ -1,14 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowLeft,
   Check,
   Code2,
+  Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
+  FileAudio,
+  FileText,
   Folder,
   History,
   Indent,
   Info,
+  Link2,
   Lock,
   LockOpen,
   Outdent,
@@ -20,7 +33,6 @@ import {
   Redo2,
   Star,
   Tag as TagIcon,
-  Terminal,
   Trash2,
   Undo2,
   X,
@@ -28,9 +40,11 @@ import {
 import { useNotes } from '../context/NotesContext';
 import {
   ChecklistItem,
+  CodeBlock,
   EditorMode,
   Note,
   NoteAttachment,
+  NoteBlock,
   NoteType,
   SmartCardMeta,
   TableData,
@@ -38,9 +52,10 @@ import {
 import {
   getCssFontFamily,
   NOTE_COLORS_LIGHT,
-  NOTE_TYPE_LABELS,
+  parseSketchList,
   resolveAccentForText,
   resolveNoteCardSurface,
+  serializeSketchList,
 } from '../constants/theme';
 import { DrawingCanvas } from '../components/DrawingCanvas';
 import { RichFormattingToolbar } from '../components/RichFormattingToolbar';
@@ -58,8 +73,6 @@ interface NoteEditorScreenProps {
 
 interface EditorSnapshot {
   title: string;
-  content: string;
-  noteType: NoteType;
   notebookId: number | null;
   notebookName: string;
   tagsCsv: string;
@@ -69,24 +82,303 @@ interface EditorSnapshot {
   isPrivate: boolean;
   noteFont: string;
   noteFontSize: number;
-  checklistItems: ChecklistItem[];
-  attachments: NoteAttachment[];
-  sketchPath: string | null;
-  smartCardMeta: SmartCardMeta;
-  tableData: TableData;
+  blocks: NoteBlock[];
 }
 
 const MAX_UNDO_HISTORY = 100;
 
+function makeTextBlock(text = ''): NoteBlock {
+  return { id: crypto.randomUUID(), kind: 'TEXT', text };
+}
+
+function normalizeBlocks(rawBlocks: NoteBlock[]): NoteBlock[] {
+  const merged: NoteBlock[] = [];
+  for (const b of rawBlocks) {
+    const prev = merged[merged.length - 1];
+    if (b.kind === 'TEXT' && prev && prev.kind === 'TEXT') {
+      const aText = prev.text;
+      const bText = b.text;
+      if (!aText.trim() && !bText.trim()) {
+        continue;
+      }
+      const joined = !aText.trim()
+        ? bText
+        : !bText.trim()
+        ? aText
+        : `${aText}\n${bText}`;
+      merged[merged.length - 1] = { ...prev, text: joined };
+    } else {
+      merged.push(b);
+    }
+  }
+
+  if (merged.length === 0 || merged[merged.length - 1].kind !== 'TEXT') {
+    merged.push(makeTextBlock(''));
+  }
+  return merged;
+}
+
+function parseLinkList(rawJson?: string | null): SmartCardMeta[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is Partial<SmartCardMeta> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          url: String(item.url || ''),
+          title: String(item.title || ''),
+          description: String(item.description || ''),
+          category: String(item.category || 'Bookmark'),
+          iconUrl: item.iconUrl ?? null,
+          coverImageUrl: item.coverImageUrl ?? null,
+        }));
+    }
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Partial<SmartCardMeta>;
+      if (obj.url || obj.title || obj.description) {
+        return [
+          {
+            url: String(obj.url || ''),
+            title: String(obj.title || ''),
+            description: String(obj.description || ''),
+            category: String(obj.category || 'Bookmark'),
+            iconUrl: obj.iconUrl ?? null,
+            coverImageUrl: obj.coverImageUrl ?? null,
+          },
+        ];
+      }
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
+function parseTableList(rawJson?: string | null): TableData[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (t): t is TableData =>
+          Boolean(t && typeof t === 'object' && Array.isArray((t as TableData).cells))
+      );
+    }
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as TableData).cells)) {
+      return [parsed as TableData];
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
+function parseCodeBlockList(rawJson?: string | null): CodeBlock[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is Partial<CodeBlock> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          id: String(item.id || crypto.randomUUID()),
+          language: String(item.language || 'text'),
+          code: String(item.code || ''),
+        }));
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
+function hydrateBlocksFromNote(note: Note): NoteBlock[] {
+  if (note.blocksJson && note.blocksJson.trim()) {
+    try {
+      const parsed = JSON.parse(note.blocksJson);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const valid = parsed.filter(
+          (item): item is NoteBlock =>
+            Boolean(item && typeof item === 'object' && typeof item.kind === 'string')
+        );
+        if (valid.length > 0) {
+          return normalizeBlocks(valid);
+        }
+      }
+    } catch {
+      // Fallback to legacy fields
+    }
+  }
+
+  const blocks: NoteBlock[] = [];
+  if (note.content && note.content.trim().length > 0) {
+    blocks.push(makeTextBlock(note.content));
+  }
+
+  try {
+    const checklist = JSON.parse(note.checklistJson || '[]');
+    if (Array.isArray(checklist) && checklist.length > 0) {
+      blocks.push({ id: crypto.randomUUID(), kind: 'CHECKLIST', items: checklist });
+    }
+  } catch {
+    // Ignore
+  }
+
+  for (const dataUrl of parseSketchList(note.sketchPath)) {
+    blocks.push({ id: crypto.randomUUID(), kind: 'SKETCH', dataUrl });
+  }
+
+  try {
+    const attachments = JSON.parse(note.attachmentsJson || '[]');
+    if (Array.isArray(attachments)) {
+      for (const att of attachments) {
+        if (att && typeof att === 'object') {
+          blocks.push({ id: crypto.randomUUID(), kind: 'ATTACHMENT', attachment: att });
+        }
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  for (const table of parseTableList(note.tableDataJson)) {
+    blocks.push({ id: crypto.randomUUID(), kind: 'TABLE', table });
+  }
+
+  for (const cb of parseCodeBlockList(note.codeBlocksJson)) {
+    blocks.push({
+      id: cb.id || crypto.randomUUID(),
+      kind: 'CODE',
+      language: cb.language,
+      code: cb.code,
+    });
+  }
+
+  for (const link of parseLinkList(note.smartCardMetaJson)) {
+    blocks.push({ id: crypto.randomUUID(), kind: 'LINK', link });
+  }
+
+  return normalizeBlocks(blocks);
+}
+
+function isPdfAttachment(att: NoteAttachment): boolean {
+  return (
+    att.mimeType === 'application/pdf' ||
+    att.name.toLowerCase().endsWith('.pdf')
+  );
+}
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function cloneBlock(b: NoteBlock): NoteBlock {
+  switch (b.kind) {
+    case 'TEXT':
+      return { ...b };
+    case 'ATTACHMENT':
+      return { ...b, attachment: { ...b.attachment } };
+    case 'SKETCH':
+      return { ...b };
+    case 'TABLE':
+      return {
+        ...b,
+        table: {
+          rows: b.table.rows,
+          cols: b.table.cols,
+          cells: b.table.cells.map((row) => [...row]),
+        },
+      };
+    case 'CHECKLIST':
+      return { ...b, items: b.items.map((item) => ({ ...item })) };
+    case 'CODE':
+      return { ...b };
+    case 'LINK':
+      return { ...b, link: { ...b.link } };
+  }
+}
+
+function areBlocksEqual(a: NoteBlock[], b: NoteBlock[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x.id !== y.id || x.kind !== y.kind) return false;
+    switch (x.kind) {
+      case 'TEXT':
+        if (x.text !== (y as typeof x).text) return false;
+        break;
+      case 'ATTACHMENT':
+        if (x.attachment.id !== (y as typeof x).attachment.id) return false;
+        break;
+      case 'SKETCH':
+        if (x.dataUrl !== (y as typeof x).dataUrl) return false;
+        break;
+      case 'CODE': {
+        const yc = y as typeof x;
+        if (x.language !== yc.language || x.code !== yc.code) return false;
+        break;
+      }
+      case 'LINK': {
+        const yl = (y as typeof x).link;
+        if (
+          x.link.url !== yl.url ||
+          x.link.title !== yl.title ||
+          x.link.description !== yl.description ||
+          x.link.category !== yl.category
+        ) {
+          return false;
+        }
+        break;
+      }
+      case 'CHECKLIST': {
+        const yi = (y as typeof x).items;
+        if (x.items.length !== yi.length) return false;
+        for (let k = 0; k < x.items.length; k++) {
+          if (
+            x.items[k].id !== yi[k].id ||
+            x.items[k].text !== yi[k].text ||
+            x.items[k].isChecked !== yi[k].isChecked ||
+            x.items[k].indentLevel !== yi[k].indentLevel
+          ) {
+            return false;
+          }
+        }
+        break;
+      }
+      case 'TABLE': {
+        const yt = (y as typeof x).table;
+        if (
+          x.table.rows !== yt.rows ||
+          x.table.cols !== yt.cols ||
+          x.table.cells.length !== yt.cells.length
+        ) {
+          return false;
+        }
+        for (let r = 0; r < x.table.cells.length; r++) {
+          if (x.table.cells[r].length !== yt.cells[r].length) return false;
+          for (let c = 0; c < x.table.cells[r].length; c++) {
+            if (x.table.cells[r][c] !== yt.cells[r][c]) return false;
+          }
+        }
+        break;
+      }
+    }
+  }
+  return true;
+}
+
 function createEmptySnapshot(
-  defaultType: NoteType,
   defaultFont: string,
   defaultFontSize: number
 ): EditorSnapshot {
   return {
     title: '',
-    content: '',
-    noteType: defaultType,
     notebookId: null,
     notebookName: 'Uncategorized',
     tagsCsv: '',
@@ -96,37 +388,14 @@ function createEmptySnapshot(
     isPrivate: false,
     noteFont: defaultFont,
     noteFontSize: defaultFontSize,
-    checklistItems: [],
-    attachments: [],
-    sketchPath: null,
-    smartCardMeta: {
-      url: '',
-      title: '',
-      description: '',
-      category: 'Bookmark',
-    },
-    tableData: {
-      rows: 2,
-      cols: 2,
-      cells: [
-        ['', ''],
-        ['', ''],
-      ],
-    },
+    blocks: [makeTextBlock('')],
   };
 }
 
 function cloneSnapshot(s: EditorSnapshot): EditorSnapshot {
   return {
     ...s,
-    checklistItems: s.checklistItems.map((item) => ({ ...item })),
-    attachments: s.attachments.map((att) => ({ ...att })),
-    smartCardMeta: { ...s.smartCardMeta },
-    tableData: {
-      rows: s.tableData.rows,
-      cols: s.tableData.cols,
-      cells: s.tableData.cells.map((row) => [...row]),
-    },
+    blocks: s.blocks.map(cloneBlock),
   };
 }
 
@@ -134,8 +403,6 @@ function areSnapshotsEqual(a: EditorSnapshot, b: EditorSnapshot): boolean {
   if (a === b) return true;
   if (
     a.title !== b.title ||
-    a.content !== b.content ||
-    a.noteType !== b.noteType ||
     a.notebookId !== b.notebookId ||
     a.notebookName !== b.notebookName ||
     a.tagsCsv !== b.tagsCsv ||
@@ -144,63 +411,208 @@ function areSnapshotsEqual(a: EditorSnapshot, b: EditorSnapshot): boolean {
     a.isFavorite !== b.isFavorite ||
     a.isPrivate !== b.isPrivate ||
     a.noteFont !== b.noteFont ||
-    a.noteFontSize !== b.noteFontSize ||
-    a.sketchPath !== b.sketchPath
+    a.noteFontSize !== b.noteFontSize
   ) {
     return false;
   }
+  return areBlocksEqual(a.blocks, b.blocks);
+}
 
-  if (
-    a.smartCardMeta.url !== b.smartCardMeta.url ||
-    a.smartCardMeta.title !== b.smartCardMeta.title ||
-    a.smartCardMeta.description !== b.smartCardMeta.description ||
-    a.smartCardMeta.category !== b.smartCardMeta.category
-  ) {
-    return false;
-  }
+interface AutoGrowTextareaProps {
+  value: string;
+  placeholder: string;
+  fontFamily: string;
+  fontSizePx: number;
+  spellCheck: boolean;
+  onChange: (value: string, selectionStart: number, selectionEnd: number) => void;
+  onSelectionTrack: (selectionStart: number, selectionEnd: number) => void;
+  onFocusTrack: (el: HTMLTextAreaElement) => void;
+  registerEl: (el: HTMLTextAreaElement | null) => void;
+}
 
-  if (a.checklistItems !== b.checklistItems) {
-    if (a.checklistItems.length !== b.checklistItems.length) return false;
-    for (let i = 0; i < a.checklistItems.length; i++) {
-      const x = a.checklistItems[i];
-      const y = b.checklistItems[i];
-      if (
-        x.id !== y.id ||
-        x.text !== y.text ||
-        x.isChecked !== y.isChecked ||
-        x.indentLevel !== y.indentLevel
-      ) {
-        return false;
+function AutoGrowTextarea({
+  value,
+  placeholder,
+  fontFamily,
+  fontSizePx,
+  spellCheck,
+  onChange,
+  onSelectionTrack,
+  onFocusTrack,
+  registerEl,
+}: AutoGrowTextareaProps) {
+  const localRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const syncHeight = useCallback(() => {
+    const el = localRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncHeight();
+  }, [value, fontFamily, fontSizePx, syncHeight]);
+
+  useEffect(() => {
+    window.addEventListener('resize', syncHeight);
+    return () => window.removeEventListener('resize', syncHeight);
+  }, [syncHeight]);
+
+  return (
+    <textarea
+      ref={(el) => {
+        localRef.current = el;
+        registerEl(el);
+      }}
+      rows={1}
+      value={value}
+      spellCheck={spellCheck}
+      placeholder={placeholder}
+      style={{
+        fontFamily,
+        fontSize: `${fontSizePx}px`,
+        lineHeight: 1.55,
+      }}
+      onFocus={(e) => {
+        onFocusTrack(e.currentTarget);
+        onSelectionTrack(
+          e.currentTarget.selectionStart ?? value.length,
+          e.currentTarget.selectionEnd ?? value.length
+        );
+      }}
+      onClick={(e) => {
+        onFocusTrack(e.currentTarget);
+        onSelectionTrack(
+          e.currentTarget.selectionStart ?? value.length,
+          e.currentTarget.selectionEnd ?? value.length
+        );
+      }}
+      onKeyUp={(e) => {
+        onSelectionTrack(
+          e.currentTarget.selectionStart ?? value.length,
+          e.currentTarget.selectionEnd ?? value.length
+        );
+      }}
+      onSelect={(e) => {
+        onSelectionTrack(
+          e.currentTarget.selectionStart ?? value.length,
+          e.currentTarget.selectionEnd ?? value.length
+        );
+      }}
+      onChange={(e) => {
+        onChange(
+          e.target.value,
+          e.currentTarget.selectionStart ?? e.target.value.length,
+          e.currentTarget.selectionEnd ?? e.target.value.length
+        );
+      }}
+      className="w-full resize-none overflow-hidden bg-transparent py-0.5 placeholder:text-[#4A4458]/40 dark:placeholder:text-[#C8C0DD]/40 focus:outline-none"
+    />
+  );
+}
+
+interface PdfAttachmentCardProps {
+  attachment: NoteAttachment;
+  onRemove: () => void;
+}
+
+function PdfAttachmentCard({ attachment, onRemove }: PdfAttachmentCardProps) {
+  const [showPreview, setShowPreview] = useState(false);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    const src = attachment.uriOrPath;
+    if (!src) {
+      setBlobUrl(null);
+      return;
+    }
+    if (!src.startsWith('data:')) {
+      setBlobUrl(src);
+      return;
+    }
+
+    let createdUrl: string | null = null;
+    try {
+      const commaIdx = src.indexOf(',');
+      if (commaIdx !== -1) {
+        const base64 = src.slice(commaIdx + 1);
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: 'application/pdf' });
+        createdUrl = URL.createObjectURL(blob);
+        setBlobUrl(createdUrl);
+      } else {
+        setBlobUrl(src);
       }
+    } catch {
+      setBlobUrl(src);
     }
-  }
 
-  if (a.attachments !== b.attachments) {
-    if (a.attachments.length !== b.attachments.length) return false;
-    for (let i = 0; i < a.attachments.length; i++) {
-      if (a.attachments[i].id !== b.attachments[i].id) return false;
-    }
-  }
-
-  if (a.tableData !== b.tableData) {
-    if (
-      a.tableData.rows !== b.tableData.rows ||
-      a.tableData.cols !== b.tableData.cols ||
-      a.tableData.cells.length !== b.tableData.cells.length
-    ) {
-      return false;
-    }
-    for (let r = 0; r < a.tableData.cells.length; r++) {
-      const rowA = a.tableData.cells[r];
-      const rowB = b.tableData.cells[r];
-      if (rowA.length !== rowB.length) return false;
-      for (let c = 0; c < rowA.length; c++) {
-        if (rowA[c] !== rowB[c]) return false;
+    return () => {
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
       }
-    }
-  }
+    };
+  }, [attachment.uriOrPath]);
 
-  return true;
+  const effectiveHref = blobUrl || attachment.uriOrPath;
+
+  return (
+    <div className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/75 dark:bg-black/25 p-3.5 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-500/12 text-red-600 dark:text-red-400">
+            <FileText className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold truncate">{attachment.name}</div>
+            <div className="text-[11px] opacity-65 tabular-nums">
+              PDF · {formatFileSize(attachment.sizeBytes)}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowPreview((v) => !v)}
+            className="flex items-center gap-1 rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:bg-black/5 dark:hover:bg-white/10"
+          >
+            {showPreview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            <span>{showPreview ? 'Hide' : 'Preview'}</span>
+          </button>
+          <a
+            href={effectiveHref}
+            download={attachment.name}
+            className="flex items-center gap-1 rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-semibold hover:bg-black/5 dark:hover:bg-white/10"
+            title="Download PDF"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </a>
+          <button
+            type="button"
+            onClick={onRemove}
+            className="rounded-lg p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+            title="Remove PDF"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {showPreview && effectiveHref && (
+        <iframe
+          src={effectiveHref}
+          title={attachment.name}
+          className="w-full h-96 rounded-xl border border-black/10 dark:border-white/15 bg-white"
+        />
+      )}
+    </div>
+  );
 }
 
 export function NoteEditorScreen({
@@ -232,19 +644,25 @@ export function NoteEditorScreen({
 
   const [currentNoteId, setCurrentNoteId] = useState<number>(noteId);
   const [draft, setDraft] = useState<EditorSnapshot>(() =>
-    createEmptySnapshot(initialType, settings.editorFontFamily, settings.editorFontSizeSp)
+    createEmptySnapshot(settings.editorFontFamily, settings.editorFontSizeSp)
   );
   const [editorMode, setEditorMode] = useState<EditorMode>(settings.defaultEditorMode);
 
-  const [showSketchCanvas, setShowSketchCanvas] = useState(
-    noteId === 0 && initialType === 'SKETCH'
-  );
+  const [showSketchCanvas, setShowSketchCanvas] = useState(false);
+  const [editingSketchBlockId, setEditingSketchBlockId] = useState<string | null>(null);
   const [showColorMenu, setShowColorMenu] = useState(false);
   const [showAuthGate, setShowAuthGate] = useState(false);
   const [historyCounts, setHistoryCounts] = useState({ past: 0, future: 0 });
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const contentTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
+  const pdfInputRef = useRef<HTMLInputElement>(null);
+  const audioInputRef = useRef<HTMLInputElement>(null);
+
+  const textAreaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+  const activeTextBlockIdRef = useRef<string | null>(null);
+  const activeSelectionRef = useRef<{ blockId: string; start: number; end: number } | null>(
+    null
+  );
 
   const draftRef = useRef<EditorSnapshot>(draft);
   const historyRef = useRef<{
@@ -383,61 +801,18 @@ export function NoteEditorScreen({
       hydratedKeyRef.current = hydrationKey;
       setCurrentNoteId(existingNote.id);
 
-      let parsedChecklist: ChecklistItem[] = [];
-      try {
-        const raw = JSON.parse(existingNote.checklistJson || '[]');
-        if (Array.isArray(raw)) parsedChecklist = raw;
-      } catch {
-        parsedChecklist = [];
-      }
-
-      let parsedAttachments: NoteAttachment[] = [];
-      try {
-        const raw = JSON.parse(existingNote.attachmentsJson || '[]');
-        if (Array.isArray(raw)) parsedAttachments = raw;
-      } catch {
-        parsedAttachments = [];
-      }
-
-      let parsedSmartCard: SmartCardMeta = {
-        url: '',
-        title: '',
-        description: '',
-        category: 'Bookmark',
-      };
-      if (existingNote.smartCardMetaJson) {
-        try {
-          parsedSmartCard = JSON.parse(existingNote.smartCardMetaJson);
-        } catch {
-          // Keep default
-        }
-      }
-
-      let parsedTable: TableData = {
-        rows: 2,
-        cols: 2,
-        cells: [
-          ['', ''],
-          ['', ''],
-        ],
-      };
-      if (existingNote.tableDataJson) {
-        try {
-          parsedTable = JSON.parse(existingNote.tableDataJson);
-        } catch {
-          // Keep default
-        }
-      }
-
       const linkedNb =
         existingNote.notebookId !== null
           ? allNotebooks.find((item) => item.id === existingNote.notebookId)
           : undefined;
 
+      const hydratedBlocks = hydrateBlocksFromNote(existingNote);
+      const firstTextBlock = hydratedBlocks.find((b) => b.kind === 'TEXT');
+      activeTextBlockIdRef.current = firstTextBlock?.id ?? null;
+      activeSelectionRef.current = null;
+
       const initialSnapshot: EditorSnapshot = {
         title: existingNote.title,
-        content: existingNote.content,
-        noteType: existingNote.type,
         notebookId: linkedNb ? linkedNb.id : existingNote.notebookId,
         notebookName: linkedNb ? linkedNb.name : existingNote.notebookName || 'Uncategorized',
         tagsCsv: existingNote.tagsCsv || '',
@@ -447,11 +822,7 @@ export function NoteEditorScreen({
         isPrivate: existingNote.isPrivate,
         noteFont: existingNote.fontName || settings.editorFontFamily,
         noteFontSize: existingNote.fontSizeSp || settings.editorFontSizeSp,
-        checklistItems: parsedChecklist,
-        attachments: parsedAttachments,
-        sketchPath: existingNote.sketchPath || null,
-        smartCardMeta: parsedSmartCard,
-        tableData: parsedTable,
+        blocks: hydratedBlocks,
       };
 
       if (textCommitTimerRef.current !== null) {
@@ -488,18 +859,15 @@ export function NoteEditorScreen({
         : undefined;
 
       const initialSnapshot = createEmptySnapshot(
-        initialType,
         settings.editorFontFamily,
         settings.editorFontSizeSp
       );
       initialSnapshot.colorHex = nb ? nb.colorHex : defaultColor;
       initialSnapshot.notebookId = nb ? nb.id : null;
       initialSnapshot.notebookName = nb ? nb.name : 'Uncategorized';
-      if (initialType === 'CHECKLIST') {
-        initialSnapshot.checklistItems = [
-          { id: crypto.randomUUID(), text: '', isChecked: false, indentLevel: 0 },
-        ];
-      }
+
+      activeTextBlockIdRef.current = initialSnapshot.blocks[0]?.id ?? null;
+      activeSelectionRef.current = null;
 
       if (textCommitTimerRef.current !== null) {
         window.clearTimeout(textCommitTimerRef.current);
@@ -552,10 +920,7 @@ export function NoteEditorScreen({
 
   const {
     title,
-    content,
-    noteType,
     notebookId,
-    notebookName,
     tagsCsv,
     colorHex,
     isPinned,
@@ -563,31 +928,58 @@ export function NoteEditorScreen({
     isPrivate,
     noteFont,
     noteFontSize,
-    checklistItems,
-    attachments,
-    sketchPath,
-    smartCardMeta,
-    tableData,
+    blocks,
   } = draft;
 
   const canUndo = historyCounts.past > 0;
   const canRedo = historyCounts.future > 0;
 
-  function derivedHasTableText(td: TableData) {
-    return td.cells.some((row) => row.some((c) => c.trim().length > 0));
-  }
-
   const buildNotePayload = (): Partial<Note> & { id?: number } => {
     const cur = draftRef.current;
-    const derivedType: NoteType =
-      cur.checklistItems.length > 0 && cur.noteType === 'TEXT'
-        ? 'CHECKLIST'
-        : cur.noteType;
+
+    const cleanBlocks = cur.blocks.filter(
+      (b) => b.kind !== 'TEXT' || b.text.trim().length > 0
+    );
+
+    const textParts: string[] = [];
+    const checklistItems: ChecklistItem[] = [];
+    const attachments: NoteAttachment[] = [];
+    const sketches: string[] = [];
+    const links: SmartCardMeta[] = [];
+    const tables: TableData[] = [];
+    const codeBlocks: CodeBlock[] = [];
+
+    for (const b of cleanBlocks) {
+      switch (b.kind) {
+        case 'TEXT':
+          textParts.push(b.text);
+          break;
+        case 'CHECKLIST':
+          checklistItems.push(...b.items);
+          break;
+        case 'ATTACHMENT':
+          attachments.push(b.attachment);
+          break;
+        case 'SKETCH':
+          sketches.push(b.dataUrl);
+          break;
+        case 'LINK':
+          links.push(b.link);
+          break;
+        case 'TABLE':
+          tables.push(b.table);
+          break;
+        case 'CODE':
+          codeBlocks.push({ id: b.id, language: b.language, code: b.code });
+          break;
+      }
+    }
+
     return {
       id: currentNoteId,
       title: cur.title,
-      content: cur.content,
-      type: derivedType,
+      content: textParts.join('\n\n'),
+      type: 'TEXT',
       notebookId: cur.notebookId,
       notebookName: cur.notebookName,
       tagsCsv: cur.tagsCsv,
@@ -595,14 +987,13 @@ export function NoteEditorScreen({
       isPinned: cur.isPinned,
       isFavorite: cur.isFavorite,
       isPrivate: cur.isPrivate,
-      checklistJson: JSON.stringify(cur.checklistItems),
-      attachmentsJson: JSON.stringify(cur.attachments),
-      sketchPath: cur.sketchPath,
-      smartCardMetaJson:
-        derivedType === 'SMART_CARD' || derivedType === 'LINK_BOOKMARK'
-          ? JSON.stringify(cur.smartCardMeta)
-          : null,
-      tableDataJson: derivedType === 'TABLE' ? JSON.stringify(cur.tableData) : null,
+      checklistJson: JSON.stringify(checklistItems),
+      attachmentsJson: JSON.stringify(attachments),
+      sketchPath: serializeSketchList(sketches),
+      smartCardMetaJson: links.length > 0 ? JSON.stringify(links) : null,
+      tableDataJson: tables.length > 0 ? JSON.stringify(tables) : null,
+      codeBlocksJson: codeBlocks.length > 0 ? JSON.stringify(codeBlocks) : null,
+      blocksJson: cleanBlocks.length > 0 ? JSON.stringify(cleanBlocks) : null,
       fontName: cur.noteFont,
       fontSizeSp: cur.noteFontSize,
     };
@@ -615,12 +1006,7 @@ export function NoteEditorScreen({
     const payload = buildNotePayload();
     const hasContent =
       Boolean(cur.title.trim()) ||
-      Boolean(cur.content.trim()) ||
-      cur.checklistItems.length > 0 ||
-      cur.attachments.length > 0 ||
-      Boolean(cur.sketchPath) ||
-      Boolean(cur.smartCardMeta.url.trim()) ||
-      derivedHasTableText(cur.tableData);
+      cur.blocks.some((b) => b.kind !== 'TEXT' || b.text.trim().length > 0);
     if (!hasContent && currentNoteId === 0) {
       return 0;
     }
@@ -650,6 +1036,7 @@ export function NoteEditorScreen({
       }
       if (showSketchCanvas) {
         setShowSketchCanvas(false);
+        setEditingSketchBlockId(null);
         return true;
       }
       if (showColorMenu) {
@@ -661,104 +1048,373 @@ export function NoteEditorScreen({
     });
   }, [registerBackHandler, showAuthGate, showSketchCanvas, showColorMenu, onBack]);
 
+  const insertBlocksAtCursor = useCallback(
+    (newBlocks: NoteBlock[]) => {
+      if (newBlocks.length === 0) return;
+
+      let nextTrailingTextId: string | null = null;
+
+      applyDraftChange((prev) => {
+        const list = prev.blocks;
+        const activeId = activeTextBlockIdRef.current;
+        let targetIdx = activeId
+          ? list.findIndex((b) => b.id === activeId && b.kind === 'TEXT')
+          : -1;
+        if (targetIdx === -1) {
+          for (let i = list.length - 1; i >= 0; i--) {
+            if (list[i].kind === 'TEXT') {
+              targetIdx = i;
+              break;
+            }
+          }
+        }
+
+        if (targetIdx === -1) {
+          const trailing = makeTextBlock('');
+          nextTrailingTextId = trailing.id;
+          return {
+            ...prev,
+            blocks: normalizeBlocks([...list, ...newBlocks, trailing]),
+          };
+        }
+
+        const target = list[targetIdx];
+        if (target.kind !== 'TEXT') return prev;
+
+        const sel = activeSelectionRef.current;
+        const rawPos =
+          sel && sel.blockId === target.id ? sel.start : target.text.length;
+        const clampedPos = Math.max(0, Math.min(target.text.length, rawPos));
+
+        const beforeRaw = target.text.slice(0, clampedPos);
+        const afterRaw = target.text.slice(clampedPos);
+        const before = beforeRaw.replace(/\n+$/, '');
+        const after = afterRaw.replace(/^\n+/, '');
+
+        const replacement: NoteBlock[] = [];
+        if (before.length > 0) {
+          replacement.push({ ...target, text: before });
+        }
+        replacement.push(...newBlocks);
+
+        if (after.length > 0) {
+          const afterBlock = makeTextBlock(after);
+          nextTrailingTextId = afterBlock.id;
+          replacement.push(afterBlock);
+        } else {
+          const nextBlock = list[targetIdx + 1];
+          if (nextBlock && nextBlock.kind === 'TEXT') {
+            nextTrailingTextId = nextBlock.id;
+          } else {
+            const trailing = makeTextBlock('');
+            nextTrailingTextId = trailing.id;
+            replacement.push(trailing);
+          }
+        }
+
+        const nextList = [
+          ...list.slice(0, targetIdx),
+          ...replacement,
+          ...list.slice(targetIdx + 1),
+        ];
+
+        return {
+          ...prev,
+          blocks: normalizeBlocks(nextList),
+        };
+      }, 'immediate');
+
+      if (nextTrailingTextId) {
+        activeTextBlockIdRef.current = nextTrailingTextId;
+        activeSelectionRef.current = {
+          blockId: nextTrailingTextId,
+          start: 0,
+          end: 0,
+        };
+      }
+    },
+    [applyDraftChange]
+  );
+
+  const removeBlock = useCallback(
+    (blockId: string) => {
+      applyDraftChange(
+        (prev) => ({
+          ...prev,
+          blocks: normalizeBlocks(prev.blocks.filter((b) => b.id !== blockId)),
+        }),
+        'immediate'
+      );
+    },
+    [applyDraftChange]
+  );
+
   const handleFormatAction = (snippet: string, wrapPair?: [string, string]) => {
-    const el = contentTextareaRef.current;
-    const curContent = draftRef.current.content;
-    if (!el) {
-      applyDraftChange((prev) => ({ ...prev, content: prev.content + snippet }), 'immediate');
-      return;
+    const curBlocks = draftRef.current.blocks;
+    const activeId = activeTextBlockIdRef.current;
+    let targetBlock = curBlocks.find((b) => b.id === activeId && b.kind === 'TEXT');
+    if (!targetBlock) {
+      for (let i = curBlocks.length - 1; i >= 0; i--) {
+        if (curBlocks[i].kind === 'TEXT') {
+          targetBlock = curBlocks[i];
+          break;
+        }
+      }
     }
-    const start = el.selectionStart ?? curContent.length;
-    const end = el.selectionEnd ?? curContent.length;
-    const selected = curContent.slice(start, end);
+    if (!targetBlock || targetBlock.kind !== 'TEXT') return;
+
+    const el = textAreaRefs.current.get(targetBlock.id) ?? null;
+    const curText = targetBlock.text;
+    const sel = activeSelectionRef.current;
+    const start = el
+      ? (el.selectionStart ?? curText.length)
+      : sel && sel.blockId === targetBlock.id
+      ? sel.start
+      : curText.length;
+    const end = el
+      ? (el.selectionEnd ?? curText.length)
+      : sel && sel.blockId === targetBlock.id
+      ? sel.end
+      : curText.length;
+    const selected = curText.slice(start, end);
 
     let nextText: string;
     let nextCursor: number;
     if (wrapPair && selected.length > 0) {
       nextText =
-        curContent.slice(0, start) +
+        curText.slice(0, start) +
         wrapPair[0] +
         selected +
         wrapPair[1] +
-        curContent.slice(end);
+        curText.slice(end);
       nextCursor = end + wrapPair[0].length + wrapPair[1].length;
     } else {
-      nextText = curContent.slice(0, start) + snippet + curContent.slice(end);
+      nextText = curText.slice(0, start) + snippet + curText.slice(end);
       nextCursor = start + snippet.length;
     }
-    applyDraftChange((prev) => ({ ...prev, content: nextText }), 'immediate');
+
+    const blockId = targetBlock.id;
+    applyDraftChange(
+      (prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((b) =>
+          b.id === blockId && b.kind === 'TEXT' ? { ...b, text: nextText } : b
+        ),
+      }),
+      'immediate'
+    );
+    activeTextBlockIdRef.current = blockId;
+    activeSelectionRef.current = { blockId, start: nextCursor, end: nextCursor };
+
     requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(nextCursor, nextCursor);
+      const targetEl = textAreaRefs.current.get(blockId);
+      if (targetEl) {
+        targetEl.focus();
+        targetEl.setSelectionRange(nextCursor, nextCursor);
+      }
     });
   };
 
-  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFilesSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kindLabel: string,
+    fallbackMime: string
+  ) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const added: NoteAttachment[] = [];
+    const addedBlocks: NoteBlock[] = [];
     for (const file of Array.from(files)) {
       const dataUrl = await new Promise<string>((resolve) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
         reader.readAsDataURL(file);
       });
-      added.push({
+      addedBlocks.push({
         id: crypto.randomUUID(),
-        name: file.name,
-        uriOrPath: dataUrl,
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: file.size,
-        addedTimestamp: Date.now(),
+        kind: 'ATTACHMENT',
+        attachment: {
+          id: crypto.randomUUID(),
+          name: file.name,
+          uriOrPath: dataUrl,
+          mimeType: file.type || fallbackMime,
+          sizeBytes: file.size,
+          addedTimestamp: Date.now(),
+        },
       });
     }
-    applyDraftChange(
-      (prev) => ({ ...prev, attachments: [...prev.attachments, ...added] }),
-      'immediate'
-    );
-    emitToast(`Attached ${added.length} file(s)`);
+    insertBlocksAtCursor(addedBlocks);
+    emitToast(`Added ${addedBlocks.length} ${kindLabel}`);
     e.target.value = '';
   };
 
-  const updateTableCell = (r: number, c: number, val: string) => {
+  const handleAddSketch = () => {
+    setEditingSketchBlockId(null);
+    setShowSketchCanvas(true);
+  };
+
+  const handleAddTable = () => {
+    insertBlocksAtCursor([
+      {
+        id: crypto.randomUUID(),
+        kind: 'TABLE',
+        table: {
+          rows: 2,
+          cols: 2,
+          cells: [
+            ['', ''],
+            ['', ''],
+          ],
+        },
+      },
+    ]);
+    emitToast('Table added');
+  };
+
+  const handleAddChecklist = () => {
+    insertBlocksAtCursor([
+      {
+        id: crypto.randomUUID(),
+        kind: 'CHECKLIST',
+        items: [
+          {
+            id: crypto.randomUUID(),
+            text: '',
+            isChecked: false,
+            indentLevel: 0,
+          },
+        ],
+      },
+    ]);
+  };
+
+  const handleAddCodeBlock = () => {
+    insertBlocksAtCursor([
+      {
+        id: crypto.randomUUID(),
+        kind: 'CODE',
+        language: 'javascript',
+        code: '',
+      },
+    ]);
+    emitToast('Code block added');
+  };
+
+  const handleAddLink = () => {
+    insertBlocksAtCursor([
+      {
+        id: crypto.randomUUID(),
+        kind: 'LINK',
+        link: {
+          url: '',
+          title: '',
+          description: '',
+          category: 'Bookmark',
+        },
+      },
+    ]);
+    emitToast('Link card added');
+  };
+
+  const updateTableCell = (blockId: string, r: number, c: number, val: string) => {
     applyDraftChange(
       (prev) => ({
         ...prev,
-        tableData: {
-          ...prev.tableData,
-          cells: prev.tableData.cells.map((row, ri) =>
-            ri === r ? row.map((cell, ci) => (ci === c ? val : cell)) : row
-          ),
-        },
+        blocks: prev.blocks.map((b) =>
+          b.id === blockId && b.kind === 'TABLE'
+            ? {
+                ...b,
+                table: {
+                  ...b.table,
+                  cells: b.table.cells.map((row, ri) =>
+                    ri === r ? row.map((cell, ci) => (ci === c ? val : cell)) : row
+                  ),
+                },
+              }
+            : b
+        ),
       }),
       'coalesce'
     );
   };
 
-  const addTableRow = () => {
+  const addTableRow = (blockId: string) => {
     applyDraftChange(
       (prev) => ({
         ...prev,
-        tableData: {
-          rows: prev.tableData.rows + 1,
-          cols: prev.tableData.cols,
-          cells: [...prev.tableData.cells, Array(prev.tableData.cols).fill('')],
-        },
+        blocks: prev.blocks.map((b) =>
+          b.id === blockId && b.kind === 'TABLE'
+            ? {
+                ...b,
+                table: {
+                  rows: b.table.rows + 1,
+                  cols: b.table.cols,
+                  cells: [...b.table.cells, Array(b.table.cols).fill('')],
+                },
+              }
+            : b
+        ),
       }),
       'immediate'
     );
   };
 
-  const addTableCol = () => {
+  const addTableCol = (blockId: string) => {
     applyDraftChange(
       (prev) => ({
         ...prev,
-        tableData: {
-          rows: prev.tableData.rows,
-          cols: prev.tableData.cols + 1,
-          cells: prev.tableData.cells.map((row) => [...row, '']),
-        },
+        blocks: prev.blocks.map((b) =>
+          b.id === blockId && b.kind === 'TABLE'
+            ? {
+                ...b,
+                table: {
+                  rows: b.table.rows,
+                  cols: b.table.cols + 1,
+                  cells: b.table.cells.map((row) => [...row, '']),
+                },
+              }
+            : b
+        ),
+      }),
+      'immediate'
+    );
+  };
+
+  const removeTableRow = (blockId: string) => {
+    applyDraftChange(
+      (prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((b) => {
+          if (b.id !== blockId || b.kind !== 'TABLE' || b.table.rows <= 1) return b;
+          return {
+            ...b,
+            table: {
+              rows: b.table.rows - 1,
+              cols: b.table.cols,
+              cells: b.table.cells.slice(0, -1),
+            },
+          };
+        }),
+      }),
+      'immediate'
+    );
+  };
+
+  const removeTableCol = (blockId: string) => {
+    applyDraftChange(
+      (prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((b) => {
+          if (b.id !== blockId || b.kind !== 'TABLE' || b.table.cols <= 1) return b;
+          return {
+            ...b,
+            table: {
+              rows: b.table.rows,
+              cols: b.table.cols - 1,
+              cells: b.table.cells.map((row) => row.slice(0, -1)),
+            },
+          };
+        }),
       }),
       'immediate'
     );
@@ -776,25 +1432,59 @@ export function NoteEditorScreen({
   const surfaceColor = resolveNoteCardSurface(effectiveColorHex, isDarkTheme);
 
   if (showSketchCanvas) {
+    const editingBlock = editingSketchBlockId
+      ? blocks.find((b) => b.id === editingSketchBlockId && b.kind === 'SKETCH')
+      : undefined;
+    const initialSketchUrl =
+      editingBlock && editingBlock.kind === 'SKETCH' ? editingBlock.dataUrl : null;
+
     return (
       <DrawingCanvas
-        initialImageDataUrl={sketchPath}
+        initialImageDataUrl={initialSketchUrl}
         onSaveDrawing={(dataUrl) => {
-          applyDraftChange(
-            (prev) => ({
-              ...prev,
-              sketchPath: dataUrl,
-              noteType: prev.noteType === 'TEXT' ? 'SKETCH' : prev.noteType,
-            }),
-            'immediate'
-          );
+          if (editingSketchBlockId) {
+            applyDraftChange(
+              (prev) => ({
+                ...prev,
+                blocks: prev.blocks.map((b) =>
+                  b.id === editingSketchBlockId && b.kind === 'SKETCH'
+                    ? { ...b, dataUrl }
+                    : b
+                ),
+              }),
+              'immediate'
+            );
+          } else {
+            insertBlocksAtCursor([
+              { id: crypto.randomUUID(), kind: 'SKETCH', dataUrl },
+            ]);
+          }
           setShowSketchCanvas(false);
+          setEditingSketchBlockId(null);
           emitToast('Sketch saved to note');
         }}
-        onCancel={() => setShowSketchCanvas(false)}
+        onCancel={() => {
+          setShowSketchCanvas(false);
+          setEditingSketchBlockId(null);
+        }}
       />
     );
   }
+
+  const focusLastTextBlock = () => {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === 'TEXT') {
+        const el = textAreaRefs.current.get(b.id);
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+        break;
+      }
+    }
+  };
 
   return (
     <div
@@ -1022,39 +1712,6 @@ export function NoteEditorScreen({
           </select>
         </label>
 
-        <select
-          value={noteType}
-          onChange={(e) => {
-            const nextType = e.target.value as NoteType;
-            applyDraftChange(
-              (prev) => ({
-                ...prev,
-                noteType: nextType,
-                checklistItems:
-                  nextType === 'CHECKLIST' && prev.checklistItems.length === 0
-                    ? [
-                        {
-                          id: crypto.randomUUID(),
-                          text: '',
-                          isChecked: false,
-                          indentLevel: 0,
-                        },
-                      ]
-                    : prev.checklistItems,
-              }),
-              'immediate'
-            );
-          }}
-          aria-label="Note type"
-          className="max-w-full rounded-lg border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 px-2.5 py-1.5 font-medium focus:outline-none"
-        >
-          {(Object.keys(NOTE_TYPE_LABELS) as NoteType[]).map((t) => (
-            <option key={t} value={t} className="text-black">
-              {NOTE_TYPE_LABELS[t]}
-            </option>
-          ))}
-        </select>
-
         <div className="flex items-center gap-1.5 rounded-lg border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 px-2.5 py-1.5 flex-1 min-w-[140px] max-w-full sm:max-w-xs">
           <TagIcon className="h-3.5 w-3.5 text-[#7C4DFF] shrink-0" />
           <input
@@ -1094,8 +1751,22 @@ export function NoteEditorScreen({
       </div>
 
       {/* Main Editor Workspace */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5">
-        <div className="mx-auto max-w-4xl space-y-5">
+      <div
+        className="flex-1 overflow-y-auto px-4 sm:px-8 py-5 cursor-text"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            focusLastTextBlock();
+          }
+        }}
+      >
+        <div
+          className="mx-auto max-w-4xl space-y-3"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              focusLastTextBlock();
+            }
+          }}
+        >
           {/* Title */}
           <input
             type="text"
@@ -1111,410 +1782,681 @@ export function NoteEditorScreen({
             className="w-full bg-transparent text-2xl sm:text-3xl font-bold tracking-tight placeholder:text-[#4A4458]/40 dark:placeholder:text-[#C8C0DD]/40 focus:outline-none"
           />
 
-          {/* Smart Card / Bookmark Editor */}
-          {(noteType === 'SMART_CARD' || noteType === 'LINK_BOOKMARK') && (
-            <div className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/70 dark:bg-black/20 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-[#673AB7] dark:text-[#D1C4E9]">
-                  {noteType === 'SMART_CARD' ? 'Smart Card' : 'Link Bookmark'}
-                </span>
-                {smartCardMeta.url && (
-                  <a
-                    href={
-                      smartCardMeta.url.startsWith('http')
-                        ? smartCardMeta.url
-                        : `https://${smartCardMeta.url}`
+          {/* Ordered Interleaved Text & Embedded Blocks */}
+          {blocks.map((block, blockIdx) => {
+            const isOnlyBlock = blocks.length === 1;
+            const isLastBlock = blockIdx === blocks.length - 1;
+
+            if (block.kind === 'TEXT') {
+              return (
+                <div key={block.id}>
+                  <AutoGrowTextarea
+                    value={block.text}
+                    placeholder={
+                      isOnlyBlock
+                        ? 'Start typing your note here...'
+                        : isLastBlock
+                        ? 'Continue writing...'
+                        : 'Write text here...'
                     }
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex items-center gap-1 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
-                  >
-                    <span>Open Link</span>
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <input
-                  type="url"
-                  value={smartCardMeta.url}
-                  onChange={(e) =>
-                    applyDraftChange(
-                      (prev) => ({
-                        ...prev,
-                        smartCardMeta: { ...prev.smartCardMeta, url: e.target.value },
-                      }),
-                      'coalesce'
-                    )
-                  }
-                  placeholder="https://example.com"
-                  className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={smartCardMeta.category}
-                  onChange={(e) =>
-                    applyDraftChange(
-                      (prev) => ({
-                        ...prev,
-                        smartCardMeta: { ...prev.smartCardMeta, category: e.target.value },
-                      }),
-                      'coalesce'
-                    )
-                  }
-                  placeholder="Category (Article, Tool, Reference)"
-                  className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={smartCardMeta.title}
-                  onChange={(e) =>
-                    applyDraftChange(
-                      (prev) => ({
-                        ...prev,
-                        smartCardMeta: { ...prev.smartCardMeta, title: e.target.value },
-                      }),
-                      'coalesce'
-                    )
-                  }
-                  placeholder="Card Title"
-                  className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={smartCardMeta.description}
-                  onChange={(e) =>
-                    applyDraftChange(
-                      (prev) => ({
-                        ...prev,
-                        smartCardMeta: {
-                          ...prev.smartCardMeta,
-                          description: e.target.value,
-                        },
-                      }),
-                      'coalesce'
-                    )
-                  }
-                  placeholder="Short description"
-                  className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Table Editor */}
-          {noteType === 'TABLE' && (
-            <div className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/70 dark:bg-black/20 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#673AB7] dark:text-[#D1C4E9] tabular-nums">
-                  Table ({tableData.rows} × {tableData.cols})
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={addTableRow}
-                    className="rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
-                  >
-                    + Row
-                  </button>
-                  <button
-                    type="button"
-                    onClick={addTableCol}
-                    className="rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
-                  >
-                    + Column
-                  </button>
-                </div>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-sm">
-                  <tbody>
-                    {tableData.cells.map((row, ri) => (
-                      <tr key={ri}>
-                        {row.map((cell, ci) => (
-                          <td
-                            key={ci}
-                            className="border border-black/15 dark:border-white/15 p-0"
-                          >
-                            <input
-                              type="text"
-                              value={cell}
-                              onChange={(e) => updateTableCell(ri, ci, e.target.value)}
-                              placeholder={`R${ri + 1}C${ci + 1}`}
-                              className="w-full min-w-[100px] bg-transparent px-2.5 py-2 focus:bg-white/50 dark:focus:bg-white/5 focus:outline-none"
-                            />
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* Sketch Preview */}
-          {sketchPath && (
-            <div className="rounded-2xl border border-black/10 dark:border-white/15 bg-white p-3">
-              <div className="flex items-center justify-between mb-2 text-xs text-[#4A4458]">
-                <span className="font-semibold">Attached Sketch</span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowSketchCanvas(true)}
-                    className="flex items-center gap-1 font-semibold text-[#673AB7] hover:underline"
-                  >
-                    <Paintbrush className="h-3.5 w-3.5" />
-                    <span>Edit Sketch</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      applyDraftChange((prev) => ({ ...prev, sketchPath: null }), 'immediate')
-                    }
-                    className="flex items-center gap-1 font-semibold text-red-600 hover:underline"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Remove</span>
-                  </button>
-                </div>
-              </div>
-              <img
-                src={sketchPath}
-                alt="Sketch"
-                className="max-h-72 w-full rounded-xl object-contain bg-white"
-              />
-            </div>
-          )}
-
-          {/* Checklist Section */}
-          {(checklistItems.length > 0 || noteType === 'CHECKLIST') && (
-            <div className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 p-4 space-y-2">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-xs font-bold text-[#673AB7] dark:text-[#D1C4E9]">
-                  Checklist ({checklistItems.filter((i) => i.isChecked).length}/
-                  {checklistItems.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    applyDraftChange(
-                      (prev) => ({
-                        ...prev,
-                        checklistItems: [
-                          ...prev.checklistItems,
-                          {
-                            id: crypto.randomUUID(),
-                            text: '',
-                            isChecked: false,
-                            indentLevel: 0,
-                          },
-                        ],
-                      }),
-                      'immediate'
-                    )
-                  }
-                  className="flex items-center gap-1 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add item</span>
-                </button>
-              </div>
-
-              {checklistItems.map((item, idx) => (
-                <div
-                  key={item.id}
-                  style={{ paddingLeft: `${item.indentLevel * 20}px` }}
-                  className="flex items-center gap-2"
-                >
-                  <input
-                    type="checkbox"
-                    checked={item.isChecked}
-                    onChange={(e) =>
+                    fontFamily={getCssFontFamily(noteFont)}
+                    fontSizePx={noteFontSize}
+                    spellCheck={settings.spellCheckEnabled}
+                    registerEl={(el) => {
+                      if (el) {
+                        textAreaRefs.current.set(block.id, el);
+                      } else {
+                        textAreaRefs.current.delete(block.id);
+                      }
+                    }}
+                    onFocusTrack={() => {
+                      activeTextBlockIdRef.current = block.id;
+                    }}
+                    onSelectionTrack={(start, end) => {
+                      activeTextBlockIdRef.current = block.id;
+                      activeSelectionRef.current = { blockId: block.id, start, end };
+                    }}
+                    onChange={(nextValue, selStart, selEnd) => {
+                      activeTextBlockIdRef.current = block.id;
+                      activeSelectionRef.current = {
+                        blockId: block.id,
+                        start: selStart,
+                        end: selEnd,
+                      };
                       applyDraftChange(
                         (prev) => ({
                           ...prev,
-                          checklistItems: prev.checklistItems.map((c, i) =>
-                            i === idx ? { ...c, isChecked: e.target.checked } : c
+                          blocks: prev.blocks.map((b) =>
+                            b.id === block.id && b.kind === 'TEXT'
+                              ? { ...b, text: nextValue }
+                              : b
                           ),
                         }),
-                        'immediate'
-                      )
-                    }
-                    className="h-4 w-4 rounded accent-[#673AB7]"
+                        'coalesce'
+                      );
+                    }}
                   />
-                  <input
-                    type="text"
-                    value={item.text}
+                </div>
+              );
+            }
+
+            if (block.kind === 'ATTACHMENT') {
+              const att = block.attachment;
+              const isImage = att.mimeType.startsWith('image/');
+              const isAudio = att.mimeType.startsWith('audio/');
+              const isPdf = isPdfAttachment(att);
+
+              if (isPdf) {
+                return (
+                  <PdfAttachmentCard
+                    key={block.id}
+                    attachment={att}
+                    onRemove={() => removeBlock(block.id)}
+                  />
+                );
+              }
+
+              if (isImage) {
+                return (
+                  <div
+                    key={block.id}
+                    className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/75 dark:bg-black/25 p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold truncate">{att.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeBlock(block.id)}
+                        className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
+                        title="Remove photo"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {att.uriOrPath && (
+                      <img
+                        src={att.uriOrPath}
+                        alt={att.name}
+                        className="max-h-72 w-full rounded-xl object-contain bg-black/5 dark:bg-black/30"
+                      />
+                    )}
+                  </div>
+                );
+              }
+
+              if (isAudio) {
+                return (
+                  <div
+                    key={block.id}
+                    className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/75 dark:bg-black/25 p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileAudio className="h-4 w-4 text-[#673AB7] dark:text-[#B388FF] shrink-0" />
+                        <span className="text-xs font-semibold truncate">{att.name}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeBlock(block.id)}
+                        className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
+                        title="Remove audio"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {att.uriOrPath && (
+                      <audio controls src={att.uriOrPath} className="w-full h-9" />
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={block.id}
+                  className="rounded-xl border border-black/10 dark:border-white/15 bg-white/70 dark:bg-black/25 p-3 flex items-center justify-between gap-2"
+                >
+                  <a
+                    href={att.uriOrPath}
+                    download={att.name}
+                    className="flex items-center gap-2 min-w-0 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
+                  >
+                    <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{att.name}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => removeBlock(block.id)}
+                    className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                    title="Remove attachment"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            }
+
+            if (block.kind === 'SKETCH') {
+              return (
+                <div
+                  key={block.id}
+                  className="rounded-2xl border border-black/10 dark:border-white/15 bg-white p-3"
+                >
+                  <div className="flex items-center justify-between mb-2 text-xs text-[#4A4458]">
+                    <span className="font-semibold">Sketch</span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSketchBlockId(block.id);
+                          setShowSketchCanvas(true);
+                        }}
+                        className="flex items-center gap-1 font-semibold text-[#673AB7] hover:underline"
+                      >
+                        <Paintbrush className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeBlock(block.id)}
+                        className="flex items-center gap-1 font-semibold text-red-600 hover:underline"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  </div>
+                  <img
+                    src={block.dataUrl}
+                    alt="Sketch"
+                    className="max-h-72 w-full rounded-xl object-contain bg-white"
+                  />
+                </div>
+              );
+            }
+
+            if (block.kind === 'CHECKLIST') {
+              return (
+                <div
+                  key={block.id}
+                  className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/60 dark:bg-black/20 p-4 space-y-2"
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-bold text-[#673AB7] dark:text-[#D1C4E9] tabular-nums">
+                      Checklist ({block.items.filter((i) => i.isChecked).length}/
+                      {block.items.length})
+                    </span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyDraftChange(
+                            (prev) => ({
+                              ...prev,
+                              blocks: prev.blocks.map((b) =>
+                                b.id === block.id && b.kind === 'CHECKLIST'
+                                  ? {
+                                      ...b,
+                                      items: [
+                                        ...b.items,
+                                        {
+                                          id: crypto.randomUUID(),
+                                          text: '',
+                                          isChecked: false,
+                                          indentLevel: 0,
+                                        },
+                                      ],
+                                    }
+                                  : b
+                              ),
+                            }),
+                            'immediate'
+                          )
+                        }
+                        className="flex items-center gap-1 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add item</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeBlock(block.id)}
+                        className="flex items-center gap-1 text-xs font-semibold text-red-600 dark:text-red-400 hover:underline"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {block.items.map((item, idx) => (
+                    <div
+                      key={item.id}
+                      style={{ paddingLeft: `${item.indentLevel * 20}px` }}
+                      className="flex items-center gap-2"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={item.isChecked}
+                        onChange={(e) =>
+                          applyDraftChange(
+                            (prev) => ({
+                              ...prev,
+                              blocks: prev.blocks.map((b) =>
+                                b.id === block.id && b.kind === 'CHECKLIST'
+                                  ? {
+                                      ...b,
+                                      items: b.items.map((c, i) =>
+                                        i === idx
+                                          ? { ...c, isChecked: e.target.checked }
+                                          : c
+                                      ),
+                                    }
+                                  : b
+                              ),
+                            }),
+                            'immediate'
+                          )
+                        }
+                        className="h-4 w-4 rounded accent-[#673AB7]"
+                      />
+                      <input
+                        type="text"
+                        value={item.text}
+                        onChange={(e) =>
+                          applyDraftChange(
+                            (prev) => ({
+                              ...prev,
+                              blocks: prev.blocks.map((b) =>
+                                b.id === block.id && b.kind === 'CHECKLIST'
+                                  ? {
+                                      ...b,
+                                      items: b.items.map((c, i) =>
+                                        i === idx ? { ...c, text: e.target.value } : c
+                                      ),
+                                    }
+                                  : b
+                              ),
+                            }),
+                            'coalesce'
+                          )
+                        }
+                        placeholder="Checklist item..."
+                        className={`flex-1 bg-transparent py-1 text-sm focus:outline-none ${
+                          item.isChecked ? 'line-through opacity-55' : ''
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyDraftChange(
+                            (prev) => ({
+                              ...prev,
+                              blocks: prev.blocks.map((b) =>
+                                b.id === block.id && b.kind === 'CHECKLIST'
+                                  ? {
+                                      ...b,
+                                      items: b.items.map((c, i) =>
+                                        i === idx
+                                          ? {
+                                              ...c,
+                                              indentLevel: Math.max(0, c.indentLevel - 1),
+                                            }
+                                          : c
+                                      ),
+                                    }
+                                  : b
+                              ),
+                            }),
+                            'immediate'
+                          )
+                        }
+                        className="rounded p-1 opacity-60 hover:opacity-100"
+                        title="Outdent"
+                      >
+                        <Outdent className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyDraftChange(
+                            (prev) => ({
+                              ...prev,
+                              blocks: prev.blocks.map((b) =>
+                                b.id === block.id && b.kind === 'CHECKLIST'
+                                  ? {
+                                      ...b,
+                                      items: b.items.map((c, i) =>
+                                        i === idx
+                                          ? {
+                                              ...c,
+                                              indentLevel: Math.min(3, c.indentLevel + 1),
+                                            }
+                                          : c
+                                      ),
+                                    }
+                                  : b
+                              ),
+                            }),
+                            'immediate'
+                          )
+                        }
+                        className="rounded p-1 opacity-60 hover:opacity-100"
+                        title="Indent"
+                      >
+                        <Indent className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyDraftChange((prev) => {
+                            const updated = prev.blocks
+                              .map((b) =>
+                                b.id === block.id && b.kind === 'CHECKLIST'
+                                  ? {
+                                      ...b,
+                                      items: b.items.filter((_, i) => i !== idx),
+                                    }
+                                  : b
+                              )
+                              .filter(
+                                (b) => b.kind !== 'CHECKLIST' || b.items.length > 0
+                              );
+                            return { ...prev, blocks: normalizeBlocks(updated) };
+                          }, 'immediate')
+                        }
+                        className="rounded p-1 opacity-60 hover:opacity-100 text-red-600"
+                        title="Remove item"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            }
+
+            if (block.kind === 'TABLE') {
+              const tbl = block.table;
+              return (
+                <div
+                  key={block.id}
+                  className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/70 dark:bg-black/20 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#673AB7] dark:text-[#D1C4E9] tabular-nums">
+                      Table ({tbl.rows} × {tbl.cols})
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => addTableRow(block.id)}
+                        className="rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        + Row
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => addTableCol(block.id)}
+                        className="rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        + Column
+                      </button>
+                      {tbl.rows > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => removeTableRow(block.id)}
+                          className="rounded-lg border border-black/10 dark:border-white/15 px-2 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                          title="Remove last row"
+                        >
+                          - Row
+                        </button>
+                      )}
+                      {tbl.cols > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => removeTableCol(block.id)}
+                          className="rounded-lg border border-black/10 dark:border-white/15 px-2 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                          title="Remove last column"
+                        >
+                          - Col
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => removeBlock(block.id)}
+                        className="rounded-lg p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                        title="Remove table"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-sm">
+                      <tbody>
+                        {tbl.cells.map((row, ri) => (
+                          <tr key={ri}>
+                            {row.map((cell, ci) => (
+                              <td
+                                key={ci}
+                                className="border border-black/15 dark:border-white/15 p-0"
+                              >
+                                <input
+                                  type="text"
+                                  value={cell}
+                                  onChange={(e) =>
+                                    updateTableCell(block.id, ri, ci, e.target.value)
+                                  }
+                                  placeholder={`R${ri + 1}C${ci + 1}`}
+                                  className="w-full min-w-[100px] bg-transparent px-2.5 py-2 focus:bg-white/50 dark:focus:bg-white/5 focus:outline-none"
+                                />
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            }
+
+            if (block.kind === 'CODE') {
+              return (
+                <div
+                  key={block.id}
+                  className="rounded-2xl border border-black/10 dark:border-white/15 bg-black/5 dark:bg-black/30 p-4 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Code2 className="h-4 w-4 text-[#673AB7] dark:text-[#D1C4E9] shrink-0" />
+                      <input
+                        type="text"
+                        value={block.language}
+                        onChange={(e) =>
+                          applyDraftChange(
+                            (prev) => ({
+                              ...prev,
+                              blocks: prev.blocks.map((b) =>
+                                b.id === block.id && b.kind === 'CODE'
+                                  ? { ...b, language: e.target.value }
+                                  : b
+                              ),
+                            }),
+                            'coalesce'
+                          )
+                        }
+                        placeholder="Language (js, py, sql...)"
+                        className="w-36 rounded-lg border border-black/10 dark:border-white/15 bg-white/70 dark:bg-[#18132B] px-2.5 py-1 text-xs font-mono focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(block.code);
+                          emitToast('Code copied');
+                        }}
+                        className="flex items-center gap-1 rounded-lg border border-black/10 dark:border-white/15 px-2.5 py-1 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeBlock(block.id)}
+                        className="rounded-lg p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                        title="Remove code block"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={5}
+                    value={block.code}
                     onChange={(e) =>
                       applyDraftChange(
                         (prev) => ({
                           ...prev,
-                          checklistItems: prev.checklistItems.map((c, i) =>
-                            i === idx ? { ...c, text: e.target.value } : c
+                          blocks: prev.blocks.map((b) =>
+                            b.id === block.id && b.kind === 'CODE'
+                              ? { ...b, code: e.target.value }
+                              : b
                           ),
                         }),
                         'coalesce'
                       )
                     }
-                    placeholder="Checklist item..."
-                    className={`flex-1 bg-transparent py-1 text-sm focus:outline-none ${
-                      item.isChecked ? 'line-through opacity-55' : ''
-                    }`}
+                    placeholder="// Paste or write code..."
+                    spellCheck={false}
+                    style={{ fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}
+                    className="w-full resize-y rounded-xl border border-black/10 dark:border-white/10 bg-white/80 dark:bg-[#141024] p-3 text-sm leading-relaxed focus:outline-none"
                   />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      applyDraftChange(
-                        (prev) => ({
-                          ...prev,
-                          checklistItems: prev.checklistItems.map((c, i) =>
-                            i === idx
-                              ? { ...c, indentLevel: Math.max(0, c.indentLevel - 1) }
-                              : c
-                          ),
-                        }),
-                        'immediate'
-                      )
-                    }
-                    className="rounded p-1 opacity-60 hover:opacity-100"
-                    title="Outdent"
-                  >
-                    <Outdent className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      applyDraftChange(
-                        (prev) => ({
-                          ...prev,
-                          checklistItems: prev.checklistItems.map((c, i) =>
-                            i === idx
-                              ? { ...c, indentLevel: Math.min(3, c.indentLevel + 1) }
-                              : c
-                          ),
-                        }),
-                        'immediate'
-                      )
-                    }
-                    className="rounded p-1 opacity-60 hover:opacity-100"
-                    title="Indent"
-                  >
-                    <Indent className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      applyDraftChange(
-                        (prev) => ({
-                          ...prev,
-                          checklistItems: prev.checklistItems.filter((_, i) => i !== idx),
-                        }),
-                        'immediate'
-                      )
-                    }
-                    className="rounded p-1 opacity-60 hover:opacity-100 text-red-600"
-                    title="Remove item"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
                 </div>
-              ))}
-            </div>
-          )}
-
-          {/* Code Header */}
-          {noteType === 'CODE' && (
-            <div className="flex items-center gap-2 text-xs font-mono text-[#673AB7] dark:text-[#D1C4E9]">
-              <Terminal className="h-4 w-4" />
-              <span>Code Snippet Mode</span>
-            </div>
-          )}
-
-          {/* Content Body */}
-          <textarea
-            ref={contentTextareaRef}
-            value={content}
-            onChange={(e) =>
-              applyDraftChange(
-                (prev) => ({ ...prev, content: e.target.value }),
-                'coalesce'
-              )
+              );
             }
-            spellCheck={settings.spellCheckEnabled}
-            placeholder="Start typing your note here..."
-            rows={14}
-            style={{
-              fontFamily:
-                noteType === 'CODE'
-                  ? "'JetBrains Mono', ui-monospace, monospace"
-                  : getCssFontFamily(noteFont),
-              fontSize: `${noteFontSize}px`,
-            }}
-            className={`w-full resize-y bg-transparent leading-relaxed placeholder:text-[#4A4458]/40 dark:placeholder:text-[#C8C0DD]/40 focus:outline-none ${
-              noteType === 'CODE'
-                ? 'rounded-xl border border-black/10 dark:border-white/15 bg-black/5 dark:bg-black/30 p-4'
-                : ''
-            }`}
-          />
 
-          {/* Attachments List */}
-          {attachments.length > 0 && (
-            <div className="space-y-2 pt-2">
-              <div className="text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] tabular-nums">
-                Attachments ({attachments.length})
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {attachments.map((att) => {
-                  const isImage = att.mimeType.startsWith('image/');
-                  const isAudio = att.mimeType.startsWith('audio/');
-                  return (
-                    <div
-                      key={att.id}
-                      className="rounded-xl border border-black/10 dark:border-white/15 bg-white/70 dark:bg-black/25 p-3 space-y-2"
+            // block.kind === 'LINK'
+            const linkItem = block.link;
+            return (
+              <div
+                key={block.id}
+                className="rounded-2xl border border-black/10 dark:border-white/15 bg-white/70 dark:bg-black/20 p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#673AB7] dark:text-[#D1C4E9]">
+                    <Link2 className="h-3.5 w-3.5" />
+                    <span>Link</span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {linkItem.url.trim() && (
+                      <a
+                        href={
+                          linkItem.url.startsWith('http')
+                            ? linkItem.url
+                            : `https://${linkItem.url}`
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex items-center gap-1 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
+                      >
+                        <span>Open Link</span>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeBlock(block.id)}
+                      className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      title="Remove link"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <a
-                          href={att.uriOrPath}
-                          download={att.name}
-                          className="flex items-center gap-2 min-w-0 text-xs font-semibold text-[#673AB7] dark:text-[#D1C4E9] hover:underline"
-                        >
-                          <Paperclip className="h-3.5 w-3.5 shrink-0" />
-                          <span className="truncate">{att.name}</span>
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            applyDraftChange(
-                              (prev) => ({
-                                ...prev,
-                                attachments: prev.attachments.filter((a) => a.id !== att.id),
-                              }),
-                              'immediate'
-                            )
-                          }
-                          className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
-                          title="Remove attachment"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                      {isImage && att.uriOrPath && (
-                        <img
-                          src={att.uriOrPath}
-                          alt={att.name}
-                          className="max-h-40 w-full rounded-lg object-cover"
-                        />
-                      )}
-                      {isAudio && att.uriOrPath && (
-                        <audio controls src={att.uriOrPath} className="w-full h-8" />
-                      )}
-                    </div>
-                  );
-                })}
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="url"
+                    value={linkItem.url}
+                    onChange={(e) =>
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          blocks: prev.blocks.map((b) =>
+                            b.id === block.id && b.kind === 'LINK'
+                              ? { ...b, link: { ...b.link, url: e.target.value } }
+                              : b
+                          ),
+                        }),
+                        'coalesce'
+                      )
+                    }
+                    placeholder="https://example.com"
+                    className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={linkItem.category}
+                    onChange={(e) =>
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          blocks: prev.blocks.map((b) =>
+                            b.id === block.id && b.kind === 'LINK'
+                              ? { ...b, link: { ...b.link, category: e.target.value } }
+                              : b
+                          ),
+                        }),
+                        'coalesce'
+                      )
+                    }
+                    placeholder="Category (Article, Tool, Reference)"
+                    className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={linkItem.title}
+                    onChange={(e) =>
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          blocks: prev.blocks.map((b) =>
+                            b.id === block.id && b.kind === 'LINK'
+                              ? { ...b, link: { ...b.link, title: e.target.value } }
+                              : b
+                          ),
+                        }),
+                        'coalesce'
+                      )
+                    }
+                    placeholder="Link Title"
+                    className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={linkItem.description}
+                    onChange={(e) =>
+                      applyDraftChange(
+                        (prev) => ({
+                          ...prev,
+                          blocks: prev.blocks.map((b) =>
+                            b.id === block.id && b.kind === 'LINK'
+                              ? { ...b, link: { ...b.link, description: e.target.value } }
+                              : b
+                          ),
+                        }),
+                        'coalesce'
+                      )
+                    }
+                    placeholder="Short description"
+                    className="rounded-xl border border-black/10 dark:border-white/15 bg-white/80 dark:bg-[#18132B] px-3 py-2 text-sm focus:outline-none"
+                  />
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })}
         </div>
       </div>
 
@@ -1531,15 +2473,40 @@ export function NoteEditorScreen({
         onFontSizeChange={(newSize) =>
           applyDraftChange((prev) => ({ ...prev, noteFontSize: newSize }), 'coalesce')
         }
-        onAddAttachment={() => fileInputRef.current?.click()}
-        onOpenSketch={() => setShowSketchCanvas(true)}
+        onAddPhoto={() => photoInputRef.current?.click()}
+        onAddSketch={handleAddSketch}
+        onAddPdf={() => pdfInputRef.current?.click()}
+        onAddAudio={() => audioInputRef.current?.click()}
+        onAddTable={handleAddTable}
+        onAddChecklist={handleAddChecklist}
+        onAddCodeBlock={handleAddCodeBlock}
+        onAddLink={handleAddLink}
       />
 
       <input
-        ref={fileInputRef}
+        ref={photoInputRef}
         type="file"
+        accept="image/*"
         multiple
-        onChange={handleFilesSelected}
+        onChange={(e) => handleFilesSelected(e, 'photo(s)', 'image/png')}
+        className="hidden"
+      />
+
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        multiple
+        onChange={(e) => handleFilesSelected(e, 'PDF(s)', 'application/pdf')}
+        className="hidden"
+      />
+
+      <input
+        ref={audioInputRef}
+        type="file"
+        accept="audio/*"
+        multiple
+        onChange={(e) => handleFilesSelected(e, 'audio file(s)', 'audio/mpeg')}
         className="hidden"
       />
 

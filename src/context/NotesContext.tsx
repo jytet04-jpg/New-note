@@ -464,6 +464,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           sketchPath: noteInput.sketchPath ?? null,
           smartCardMetaJson: noteInput.smartCardMetaJson ?? null,
           tableDataJson: noteInput.tableDataJson ?? null,
+          codeBlocksJson: noteInput.codeBlocksJson ?? null,
+          blocksJson: noteInput.blocksJson ?? null,
           fontName: noteInput.fontName ?? null,
           fontSizeSp: noteInput.fontSizeSp ?? null,
           linkedNoteIds: noteInput.linkedNoteIds ?? [],

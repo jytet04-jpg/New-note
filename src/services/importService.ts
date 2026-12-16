@@ -419,6 +419,8 @@ function parseSingleJsonNote(
     sketchPath: typeof obj.sketchPath === 'string' ? obj.sketchPath : null,
     smartCardMetaJson: typeof obj.smartCardMetaJson === 'string' ? obj.smartCardMetaJson : null,
     tableDataJson: typeof obj.tableDataJson === 'string' ? obj.tableDataJson : null,
+    codeBlocksJson: typeof obj.codeBlocksJson === 'string' ? obj.codeBlocksJson : null,
+    blocksJson: typeof obj.blocksJson === 'string' ? obj.blocksJson : null,
     fontName: typeof obj.fontName === 'string' ? obj.fontName : null,
     fontSizeSp: typeof obj.fontSizeSp === 'number' ? obj.fontSizeSp : null,
     isPinned: Boolean(obj.isPinned),

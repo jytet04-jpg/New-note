@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  Check,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -60,6 +61,30 @@ interface MindMapScreenProps {
 
 const OFFSETS_STORAGE_KEY = 'ls_notes_mindmap_offsets_v1';
 const NAV_MODE_STORAGE_KEY = 'ls_notes_mindmap_nav_mode_v1';
+const HIDDEN_FOLDERS_STORAGE_KEY = 'ls_notes_mindmap_hidden_folders_v1';
+
+function loadSavedHiddenFolders(): Set<string> {
+  try {
+    const raw = localStorage.getItem(HIDDEN_FOLDERS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((item): item is string => typeof item === 'string'));
+      }
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return new Set();
+}
+
+function saveHiddenFoldersToStorage(keys: Set<string>) {
+  try {
+    localStorage.setItem(HIDDEN_FOLDERS_STORAGE_KEY, JSON.stringify(Array.from(keys)));
+  } catch {
+    // Ignore quota errors
+  }
+}
 
 function loadSavedOffsets(): Record<string, { dx: number; dy: number }> {
   try {
@@ -321,6 +346,10 @@ export function MindMapScreen({
   const [isNavigateMode, setIsNavigateMode] = useState<boolean>(() => loadSavedNavMode());
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [hiddenFolderKeys, setHiddenFolderKeys] = useState<Set<string>>(() =>
+    loadSavedHiddenFolders()
+  );
+  const [folderFilterOpen, setFolderFilterOpen] = useState(false);
   const [nodeOffsets, setNodeOffsets] = useState<Record<string, { dx: number; dy: number }>>(
     () => loadSavedOffsets()
   );
@@ -339,7 +368,6 @@ export function MindMapScreen({
   const [quickNoteModalOpen, setQuickNoteModalOpen] = useState(false);
   const [quickNoteTitle, setQuickNoteTitle] = useState('');
   const [quickNoteContent, setQuickNoteContent] = useState('');
-  const [quickNoteType, setQuickNoteType] = useState<NoteType>('TEXT');
   const [quickNoteNotebookId, setQuickNoteNotebookId] = useState<number | null>(null);
   const [quickNoteTags, setQuickNoteTags] = useState('');
   const [quickNoteLinkToId, setQuickNoteLinkToId] = useState<number | null>(null);
@@ -388,9 +416,17 @@ export function MindMapScreen({
     }
   }, [nodeOffsets]);
 
+  useEffect(() => {
+    saveHiddenFoldersToStorage(hiddenFolderKeys);
+  }, [hiddenFolderKeys]);
+
   // Hardware / mobile back button handling for Mind Map modals, connect mode & inspector
   useEffect(() => {
     return registerBackHandler(() => {
+      if (folderFilterOpen) {
+        setFolderFilterOpen(false);
+        return true;
+      }
       if (quickNoteModalOpen) {
         setQuickNoteModalOpen(false);
         return true;
@@ -413,6 +449,7 @@ export function MindMapScreen({
     });
   }, [
     registerBackHandler,
+    folderFilterOpen,
     quickNoteModalOpen,
     quickBranchModalOpen,
     isConnectMode,
@@ -423,11 +460,73 @@ export function MindMapScreen({
   const accent = settings.accentColorHex || '#7C4DFF';
   const useDarkCanvas = isDarkTheme || blueprintDarkCanvas;
 
+  const folderFilterItems = useMemo(() => {
+    const countsByNb = new Map<number, number>();
+    let uncategorizedCount = 0;
+    rawNotes.forEach((n) => {
+      if (n.notebookId !== null) {
+        countsByNb.set(n.notebookId, (countsByNb.get(n.notebookId) ?? 0) + 1);
+      } else {
+        uncategorizedCount++;
+      }
+    });
+    const items = allNotebooks.map((nb) => ({
+      key: `nb_${nb.id}`,
+      notebookId: nb.id as number | null,
+      label: nb.name,
+      colorHex: nb.colorHex || '#7C4DFF',
+      noteCount: countsByNb.get(nb.id) ?? 0,
+    }));
+    if (uncategorizedCount > 0) {
+      items.push({
+        key: 'uncategorized',
+        notebookId: null,
+        label: 'Personal & Uncategorized',
+        colorHex: '#64748B',
+        noteCount: uncategorizedCount,
+      });
+    }
+    return items;
+  }, [allNotebooks, rawNotes]);
+
+  const visibleFolderCount = useMemo(
+    () => folderFilterItems.filter((item) => !hiddenFolderKeys.has(item.key)).length,
+    [folderFilterItems, hiddenFolderKeys]
+  );
+
+  const toggleFolderVisibility = useCallback((folderKey: string) => {
+    setHiddenFolderKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderKey)) {
+        next.delete(folderKey);
+      } else {
+        next.add(folderKey);
+      }
+      return next;
+    });
+    setSelectedNodeId(null);
+  }, []);
+
+  const visibleNotebooks = useMemo(
+    () => allNotebooks.filter((nb) => !hiddenFolderKeys.has(`nb_${nb.id}`)),
+    [allNotebooks, hiddenFolderKeys]
+  );
+
+  const visibleNotes = useMemo(
+    () =>
+      rawNotes.filter((note) =>
+        note.notebookId !== null
+          ? !hiddenFolderKeys.has(`nb_${note.notebookId}`)
+          : !hiddenFolderKeys.has('uncategorized')
+      ),
+    [rawNotes, hiddenFolderKeys]
+  );
+
   const baseGraph = useMemo(
     () =>
       buildMindMapGraph({
-        notes: rawNotes,
-        notebooks: allNotebooks,
+        notes: visibleNotes,
+        notebooks: visibleNotebooks,
         tags: allTags,
         groupBy,
         direction,
@@ -435,7 +534,15 @@ export function MindMapScreen({
         showCrossLinks,
         rootTitle: 'MAIN IDEA',
       }),
-    [rawNotes, allNotebooks, allTags, groupBy, direction, collapsedIds, showCrossLinks]
+    [
+      visibleNotes,
+      visibleNotebooks,
+      allTags,
+      groupBy,
+      direction,
+      collapsedIds,
+      showCrossLinks,
+    ]
   );
 
   // Apply manual drag offsets
@@ -527,6 +634,7 @@ export function MindMapScreen({
         origPanX: number;
         origPanY: number;
         clickedNodeId?: string;
+        downAt?: number;
         moved: boolean;
       }
     | {
@@ -535,6 +643,7 @@ export function MindMapScreen({
         nodeId: string;
         startClientX: number;
         startClientY: number;
+        downAt: number;
         dragOffsets: Array<{ id: string; origDx: number; origDy: number }>;
         moved: boolean;
       }
@@ -721,6 +830,7 @@ export function MindMapScreen({
         setIsInteracting(true);
         if (drag.mode === 'NODE') {
           setDraggingNodeId(drag.nodeId);
+          setSelectedNodeId(null);
         }
       }
 
@@ -807,18 +917,23 @@ export function MindMapScreen({
 
       if (drag.mode === 'PAN' && !drag.moved && !isConnectModeRef.current) {
         if (drag.clickedNodeId) {
-          const clicked = nodeMapRef.current.get(drag.clickedNodeId);
-          if (clicked) {
-            nodeClickHandlerRef.current(clicked);
+          const isQuickTap = !drag.downAt || Date.now() - drag.downAt < 500;
+          if (isQuickTap) {
+            const clicked = nodeMapRef.current.get(drag.clickedNodeId);
+            if (clicked) {
+              nodeClickHandlerRef.current(clicked);
+            }
           }
         } else {
           setSelectedNodeId(null);
         }
       }
       if (drag.mode === 'NODE' && !drag.moved) {
-        const clicked = nodeMapRef.current.get(drag.nodeId);
-        if (clicked) {
-          nodeClickHandlerRef.current(clicked);
+        if (Date.now() - drag.downAt < 500) {
+          const clicked = nodeMapRef.current.get(drag.nodeId);
+          if (clicked) {
+            nodeClickHandlerRef.current(clicked);
+          }
         }
       }
       activeDragRef.current = null;
@@ -970,6 +1085,7 @@ export function MindMapScreen({
         origPanX: panRef.current.x,
         origPanY: panRef.current.y,
         clickedNodeId: node.id,
+        downAt: Date.now(),
         moved: false,
       };
       setIsPanningCursor(true);
@@ -1026,14 +1142,13 @@ export function MindMapScreen({
       return { id, origDx: off.dx, origDy: off.dy };
     });
 
-    setSelectedNodeId(node.id);
-    setSubItemInput('');
     activeDragRef.current = {
       mode: 'NODE',
       pointerId: e.pointerId,
       nodeId: node.id,
       startClientX: e.clientX,
       startClientY: e.clientY,
+      downAt: Date.now(),
       dragOffsets,
       moved: false,
     };
@@ -1117,7 +1232,6 @@ export function MindMapScreen({
   ) => {
     setQuickNoteTitle('');
     setQuickNoteContent('');
-    setQuickNoteType('TEXT');
     setQuickNoteNotebookId(defaultNotebookId);
     setQuickNoteTags('');
     setQuickNoteLinkToId(linkToNoteId);
@@ -1135,17 +1249,12 @@ export function MindMapScreen({
       id: 0,
       title: cleanTitle,
       content: quickNoteContent,
-      type: quickNoteType,
+      type: 'TEXT',
       notebookId: nb ? nb.id : null,
       notebookName: nb ? nb.name : 'Uncategorized',
       colorHex: nb ? nb.colorHex : '#FFFFFF',
       tagsCsv: quickNoteTags,
-      checklistJson:
-        quickNoteType === 'CHECKLIST'
-          ? JSON.stringify([
-              { id: crypto.randomUUID(), text: 'First item', isChecked: false, indentLevel: 0 },
-            ])
-          : '[]',
+      checklistJson: '[]',
       linkedNoteIds: quickNoteLinkToId ? [quickNoteLinkToId] : [],
     });
 
@@ -1372,6 +1481,26 @@ export function MindMapScreen({
           >
             Links {showCrossLinks ? 'On' : 'Off'}
           </button>
+
+          {/* Visible Folders selector */}
+          {folderFilterItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setFolderFilterOpen((v) => !v)}
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                folderFilterOpen || visibleFolderCount < folderFilterItems.length
+                  ? 'border-emerald-500/70 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'border-[#E0D7F4] dark:border-[#362F4A] text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835]'
+              }`}
+              title="Choose which folders are visible on the Mind Map"
+            >
+              <Folder className="h-3.5 w-3.5 text-emerald-500" />
+              <span>Folders</span>
+              <span className="tabular-nums text-[11px] opacity-80">
+                {visibleFolderCount}/{folderFilterItems.length}
+              </span>
+            </button>
+          )}
 
           {/* Dark Blueprint Canvas toggle (when in Light app theme) */}
           {!isDarkTheme && (
@@ -2044,6 +2173,117 @@ export function MindMapScreen({
             </div>
           )}
 
+          {/* Folder Visibility Checklist Popover */}
+          {folderFilterOpen && folderFilterItems.length > 0 && (
+            <>
+              <div
+                className="pointer-events-auto fixed inset-0 z-30"
+                onClick={() => setFolderFilterOpen(false)}
+              />
+              <div
+                className={`pointer-events-auto absolute right-3 top-3 sm:right-6 sm:top-4 z-40 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-3.5 shadow-2xl ${
+                  useDarkCanvas
+                    ? 'border-[#2D3748] bg-[#141B29]/95 text-[#F1F5F9]'
+                    : 'border-[#E0D7F4] bg-white/95 text-[#1C1833]'
+                }`}
+              >
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-sm font-bold">Visible Folders</h3>
+                    <p className="text-[11px] opacity-65 tabular-nums">
+                      {visibleFolderCount} of {folderFilterItems.length} shown on Mind Map
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {visibleFolderCount < folderFilterItems.length ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHiddenFolderKeys(new Set());
+                          setSelectedNodeId(null);
+                        }}
+                        className="rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-500 hover:bg-emerald-500/25"
+                      >
+                        Show All
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHiddenFolderKeys(
+                            new Set(folderFilterItems.map((item) => item.key))
+                          );
+                          setSelectedNodeId(null);
+                        }}
+                        className="rounded-lg px-2 py-1 text-[11px] font-semibold opacity-70 hover:bg-white/10 hover:opacity-100"
+                      >
+                        Hide All
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setFolderFilterOpen(false)}
+                      className="rounded-lg p-1 opacity-70 hover:opacity-100"
+                      aria-label="Close folder visibility list"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-[48vh] space-y-1 overflow-y-auto pr-0.5">
+                  {folderFilterItems.map((item) => {
+                    const isVisible = !hiddenFolderKeys.has(item.key);
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => toggleFolderVisibility(item.key)}
+                        className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                          useDarkCanvas
+                            ? 'hover:bg-white/8'
+                            : 'hover:bg-[#F3EEF9]'
+                        } ${isVisible ? '' : 'opacity-55'}`}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <span
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                            style={{
+                              backgroundColor: `${item.colorHex}26`,
+                              color: item.colorHex,
+                            }}
+                          >
+                            <Folder className="h-4 w-4 stroke-[2.2]" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-semibold">
+                              {item.label}
+                            </div>
+                            <div className="text-[11px] opacity-60 tabular-nums">
+                              {item.noteCount} {item.noteCount === 1 ? 'note' : 'notes'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <span
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                            isVisible
+                              ? 'border-emerald-500 bg-emerald-500 text-white shadow-xs'
+                              : useDarkCanvas
+                              ? 'border-slate-500/60 bg-transparent text-transparent'
+                              : 'border-[#C8BFE0] bg-transparent text-transparent'
+                          }`}
+                        >
+                          <Check className="h-3.5 w-3.5 stroke-[3]" />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+
           {/* Connect Mode Banner */}
           {isConnectMode && hasAnyData && (
             <div className="pointer-events-auto absolute left-1/2 top-3 sm:top-4 -translate-x-1/2 w-[calc(100%-1.5rem)] sm:w-auto max-w-lg flex items-center justify-between gap-2 sm:gap-3 rounded-xl border border-[#38BDF8]/50 bg-[#0F172A]/95 px-3 sm:px-4 py-2 text-xs font-medium text-[#E0F2FE] shadow-lg">
@@ -2430,44 +2670,26 @@ export function MindMapScreen({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1">
-                    Branch (Notebook)
-                  </label>
-                  <select
-                    value={quickNoteNotebookId ?? ''}
-                    onChange={(e) =>
-                      setQuickNoteNotebookId(
-                        e.target.value ? Number(e.target.value) : null
-                      )
-                    }
-                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
-                  >
-                    <option value="">Uncategorized</option>
-                    {allNotebooks.map((nb) => (
-                      <option key={nb.id} value={nb.id}>
-                        {nb.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1">
-                    Note Type
-                  </label>
-                  <select
-                    value={quickNoteType}
-                    onChange={(e) => setQuickNoteType(e.target.value as NoteType)}
-                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
-                  >
-                    {(Object.keys(NOTE_TYPE_LABELS) as NoteType[]).map((t) => (
-                      <option key={t} value={t}>
-                        {NOTE_TYPE_LABELS[t]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] mb-1">
+                  Branch (Notebook)
+                </label>
+                <select
+                  value={quickNoteNotebookId ?? ''}
+                  onChange={(e) =>
+                    setQuickNoteNotebookId(
+                      e.target.value ? Number(e.target.value) : null
+                    )
+                  }
+                  className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
+                >
+                  <option value="">Uncategorized</option>
+                  {allNotebooks.map((nb) => (
+                    <option key={nb.id} value={nb.id}>
+                      {nb.name}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>
