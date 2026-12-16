@@ -2,9 +2,12 @@ import React, { useMemo, useState } from 'react';
 import {
   Code,
   Download,
+  Eye,
+  EyeOff,
   FileArchive,
   FileText,
   Globe,
+  Lock,
   Printer,
   Share2,
   Upload,
@@ -34,7 +37,7 @@ const FORMAT_OPTIONS: {
 ];
 
 export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
-  const { emitToast, allNotebooks, allTags } = useNotes();
+  const { emitToast, allNotebooks, allTags, vaultEncrypted } = useNotes();
   const [format, setFormat] = useState<ExportFormat>('PDF');
   const [exportScope, setExportScope] = useState<'SINGLE' | 'MULTI'>(note ? 'SINGLE' : 'MULTI');
   const [selectedIds, setSelectedIds] = useState<number[]>(() =>
@@ -42,6 +45,11 @@ export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
   );
   const [includeHeader, setIncludeHeader] = useState(true);
   const [includeMetadata, setIncludeMetadata] = useState(true);
+  const [encryptExport, setEncryptExport] = useState(() => vaultEncrypted);
+  const [exportPassword, setExportPassword] = useState('');
+  const [confirmExportPassword, setConfirmExportPassword] = useState('');
+  const [showExportPassword, setShowExportPassword] = useState(false);
+  const [passError, setPassError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
 
   const shareSupported = useMemo(() => canWebShareFiles(), []);
@@ -93,6 +101,17 @@ export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
       emitToast('Please select at least one note to export.');
       return;
     }
+    if (encryptExport) {
+      if (exportPassword.trim().length < 6) {
+        setPassError('Export password must be at least 6 characters.');
+        return;
+      }
+      if (exportPassword !== confirmExportPassword) {
+        setPassError('Export passwords do not match.');
+        return;
+      }
+    }
+    setPassError(null);
     setIsExporting(true);
     try {
       const result = await executeExport({
@@ -105,6 +124,7 @@ export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
         includeHeader,
         includeMetadata,
         preferShare,
+        encryptionPassword: encryptExport ? exportPassword : undefined,
       });
       if (result.location) {
         emitToast(`Saved ${result.filename} to ${result.location}`);
@@ -273,6 +293,76 @@ export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
               />
               <span>Include note creation date, tags & folder info</span>
             </label>
+          </div>
+
+          <div className="rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] p-3.5 space-y-3">
+            <label className="flex items-center justify-between gap-2.5 text-sm font-semibold cursor-pointer">
+              <span className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-[#7C4DFF]" />
+                <span>Encrypt exported file (AES-256-GCM)</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={encryptExport}
+                onChange={(e) => {
+                  setEncryptExport(e.target.checked);
+                  if (!e.target.checked) setPassError(null);
+                }}
+                className="h-4 w-4 rounded accent-[#673AB7]"
+              />
+            </label>
+
+            {encryptExport && (
+              <div className="space-y-2.5 pt-1">
+                <p className="text-[11px] text-[#4A4458] dark:text-[#C8C0DD]">
+                  {format === 'JSON'
+                    ? 'The JSON export will be encrypted with your password and can be restored in Import & Export.'
+                    : `Your ${format} file will be wrapped in an AES-256-GCM encrypted .enc.json container that can be unlocked in Import & Export.`}
+                </p>
+                <div className="relative">
+                  <input
+                    type={showExportPassword ? 'text' : 'password'}
+                    value={exportPassword}
+                    onChange={(e) => {
+                      setExportPassword(e.target.value);
+                      if (passError) setPassError(null);
+                    }}
+                    placeholder="Export password (min. 6 chars)..."
+                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] pl-3 pr-10 py-2 text-xs focus:border-[#7C4DFF] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowExportPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#4A4458] dark:text-[#C8C0DD]"
+                    aria-label={showExportPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showExportPassword ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+                <input
+                  type={showExportPassword ? 'text' : 'password'}
+                  value={confirmExportPassword}
+                  onChange={(e) => {
+                    setConfirmExportPassword(e.target.value);
+                    if (passError) setPassError(null);
+                  }}
+                  placeholder="Confirm export password..."
+                  className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] px-3 py-2 text-xs focus:border-[#7C4DFF] focus:outline-none"
+                />
+                {passError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:text-red-300"
+                  >
+                    {passError}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-3 gap-2 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#EDE7F6]/60 dark:bg-[#282046]/60 p-3 text-center">

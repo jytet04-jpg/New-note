@@ -155,3 +155,39 @@ export function encryptE2eeWorkspaceWithKey(
     e2ee: true,
   };
 }
+
+export interface EncryptedExportEnvelope extends EncryptedEnvelope {
+  app: 'InkPad';
+  encryptedExport: true;
+  originalFormat: string;
+  originalFilename: string;
+  originalMimeType: string;
+  encoding: 'utf8' | 'base64';
+}
+
+export function isEncryptedExportEnvelope(
+  value: unknown
+): value is EncryptedExportEnvelope {
+  if (!isEncryptedEnvelope(value)) return false;
+  const obj = value as unknown as Record<string, unknown>;
+  return (
+    obj.app === 'InkPad' &&
+    obj.encryptedExport === true &&
+    typeof obj.originalFormat === 'string' &&
+    typeof obj.originalFilename === 'string' &&
+    typeof obj.originalMimeType === 'string' &&
+    (obj.encoding === 'utf8' || obj.encoding === 'base64')
+  );
+}
+
+export async function decryptEncryptedExport(
+  envelope: EncryptedExportEnvelope,
+  passphrase: string
+): Promise<string> {
+  try {
+    const { plaintext } = await decryptWithPassphrase(envelope, passphrase);
+    return plaintext;
+  } catch {
+    throw new Error('Incorrect export password.');
+  }
+}

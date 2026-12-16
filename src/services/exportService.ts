@@ -1,6 +1,11 @@
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import { ChecklistItem, ExportFormat, Note, Notebook, Tag } from '../types/models';
+import {
+  bytesToBase64,
+  EncryptedExportEnvelope,
+  encryptWithPassphrase,
+} from './cryptoService';
 import { getCapacitorLanPlugin, isCapacitorNativePlatform } from './lanShareService';
 
 export interface ExportOptions {
@@ -14,6 +19,7 @@ export interface ExportOptions {
   includeHeader: boolean;
   includeMetadata: boolean;
   preferShare?: boolean;
+  encryptionPassword?: string;
 }
 
 export interface ExportResult {
@@ -415,7 +421,7 @@ async function tryShareFile(blob: Blob, filename: string, mimeType: string): Pro
   }
 }
 
-async function deliverExportBlob(
+export async function deliverExportBlob(
   blob: Blob,
   filename: string,
   mimeType: string,
@@ -480,6 +486,7 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
     includeHeader,
     includeMetadata,
     preferShare = false,
+    encryptionPassword,
   } = options;
 
   const cleanBase = (filename || 'InkPad_Export').trim().replace(/[\\/:*?"<>|]+/g, '_') || 'InkPad_Export';
@@ -488,19 +495,21 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
   const mimeType = MIME_MAP[format];
 
   let blob: Blob;
+  let textPayload: string | null = null;
 
   if (format === 'JSON') {
     const payload = buildJsonPayload(notes, notebooks, tags, forceBundle, privateSafePasscode);
-    blob = new Blob([JSON.stringify(payload, null, 2)], { type: mimeType });
+    textPayload = JSON.stringify(payload, null, 2);
+    blob = new Blob([textPayload], { type: mimeType });
   } else if (format === 'TXT') {
-    const text = buildPlainText(notes, includeHeader, includeMetadata);
-    blob = new Blob([text], { type: mimeType });
+    textPayload = buildPlainText(notes, includeHeader, includeMetadata);
+    blob = new Blob([textPayload], { type: mimeType });
   } else if (format === 'MD') {
-    const md = notes.map((n) => buildMarkdownNote(n, includeMetadata)).join('\n\n---\n\n');
-    blob = new Blob([md], { type: mimeType });
+    textPayload = notes.map((n) => buildMarkdownNote(n, includeMetadata)).join('\n\n---\n\n');
+    blob = new Blob([textPayload], { type: mimeType });
   } else if (format === 'HTML') {
-    const html = buildHtmlDocument(notes, includeHeader, includeMetadata);
-    blob = new Blob([html], { type: mimeType });
+    textPayload = buildHtmlDocument(notes, includeHeader, includeMetadata);
+    blob = new Blob([textPayload], { type: mimeType });
   } else if (format === 'ZIP') {
     const zip = new JSZip();
     notes.forEach((note, idx) => {
@@ -516,6 +525,37 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
     blob = await zip.generateAsync({ type: 'blob' });
   } else {
     blob = buildPdfBlob(notes, includeHeader, includeMetadata);
+  }
+
+  const cleanPass = encryptionPassword?.trim();
+  if (cleanPass) {
+    const isText = textPayload !== null;
+    const rawToEncrypt = isText
+      ? textPayload!
+      : bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+    const { envelope } = await encryptWithPassphrase(rawToEncrypt, cleanPass);
+    const wrapped: EncryptedExportEnvelope = {
+      ...envelope,
+      app: 'InkPad',
+      encryptedExport: true,
+      originalFormat: format,
+      originalFilename: finalFilename,
+      originalMimeType: mimeType,
+      encoding: isText ? 'utf8' : 'base64',
+    };
+    const encryptedFilename =
+      format === 'JSON'
+        ? finalFilename
+        : `${cleanBase.replace(/\.[^/.]+$/, '')}.enc.json`;
+    const encryptedBlob = new Blob([JSON.stringify(wrapped, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    return deliverExportBlob(
+      encryptedBlob,
+      encryptedFilename,
+      'application/json;charset=utf-8',
+      preferShare
+    );
   }
 
   return deliverExportBlob(blob, finalFilename, mimeType, preferShare);
