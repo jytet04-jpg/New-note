@@ -20,12 +20,14 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigInteger;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -33,22 +35,36 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -56,7 +72,7 @@ import org.json.JSONObject;
 public class LocalNetworkPlugin extends Plugin {
 
     private static final int DEFAULT_PORT = 8765;
-    private static final int MAX_BODY_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_BODY_BYTES = 25 * 1024 * 1024;
     private static final long TOKEN_TTL_MS = 12L * 60L * 60L * 1000L;
     private static final long RATE_WINDOW_MS = 60L * 1000L;
     private static final int MAX_LOGIN_ATTEMPTS = 5;
@@ -73,6 +89,8 @@ public class LocalNetworkPlugin extends Plugin {
     private volatile int activePort = DEFAULT_PORT;
     private volatile byte[] passwordSalt;
     private volatile byte[] passwordHash;
+    private volatile SSLContext cachedSslContext;
+    private volatile String tlsFingerprint256 = "";
     private volatile String workspaceJson =
         "{\"notes\":[],\"notebooks\":[],\"tags\":[],\"history\":[],\"nextId\":1}";
 
@@ -139,7 +157,13 @@ public class LocalNetworkPlugin extends Plugin {
                     this.workspaceVersion.incrementAndGet();
                 }
 
-                ServerSocket ss = new ServerSocket(port, 64, InetAddress.getByName("0.0.0.0"));
+                SSLContext sslCtx = getOrCreateTlsContext();
+                SSLServerSocketFactory ssf = sslCtx.getServerSocketFactory();
+                SSLServerSocket ss = (SSLServerSocket) ssf.createServerSocket(
+                    port,
+                    64,
+                    InetAddress.getByName("0.0.0.0")
+                );
                 this.serverSocket = ss;
                 this.activePort = port;
                 this.running = true;
@@ -438,7 +462,7 @@ public class LocalNetworkPlugin extends Plugin {
     private void handleClient(Socket socket) {
         try (Socket s = socket) {
             s.setTcpNoDelay(true);
-            s.setSoTimeout(5000);
+            s.setSoTimeout(15000);
             BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 16384);
             BufferedOutputStream out = new BufferedOutputStream(s.getOutputStream(), 32768);
 
@@ -450,10 +474,6 @@ public class LocalNetworkPlugin extends Plugin {
                 in.mark(1);
                 int peek = in.read();
                 if (peek == -1) break;
-                // Immediately drop TLS ClientHello (0x16) or non-ASCII probes instead of hanging
-                if (peek == 0x16 || peek < 0x20 || peek > 0x7E) {
-                    break;
-                }
                 in.reset();
 
                 ByteArrayOutputStream headerBuf = new ByteArrayOutputStream(1024);
@@ -532,6 +552,9 @@ public class LocalNetworkPlugin extends Plugin {
                     JSONObject obj = new JSONObject();
                     obj.put("isLanClient", true);
                     obj.put("serverRunning", true);
+                    obj.put("httpsEnabled", true);
+                    obj.put("certFingerprint", tlsFingerprint256);
+                    obj.put("e2ee", isE2eeJsonString(workspaceJson));
                     obj.put("port", activePort);
                     obj.put("hasPassword", true);
                     obj.put("envLocked", false);
@@ -577,6 +600,9 @@ public class LocalNetworkPlugin extends Plugin {
                     res.put("role", "CLIENT");
                     res.put("workspace", new JSONObject(workspaceJson));
                     res.put("version", workspaceVersion.get());
+                    res.put("httpsEnabled", true);
+                    res.put("certFingerprint", tlsFingerprint256);
+                    res.put("e2ee", isE2eeJsonString(workspaceJson));
                     sendJson(out, 200, res.toString(), keepAlive);
                     if (!keepAlive) break;
                     continue;
@@ -610,7 +636,9 @@ public class LocalNetworkPlugin extends Plugin {
                         JSONObject wsObj = reqObj.has("workspace")
                             ? reqObj.getJSONObject("workspace")
                             : reqObj;
-                        if (!wsObj.has("notes") || !wsObj.has("notebooks") || !wsObj.has("tags")) {
+                        boolean validPlain =
+                            wsObj.has("notes") && wsObj.has("notebooks") && wsObj.has("tags");
+                        if (!isE2eePayload(wsObj) && !validPlain) {
                             sendJson(out, 400, "{\"error\":\"Invalid workspace payload\"}", keepAlive);
                             if (!keepAlive) break;
                             continue;
@@ -650,7 +678,6 @@ public class LocalNetworkPlugin extends Plugin {
             }
             try {
                 out.flush();
-                s.shutdownOutput();
             } catch (Exception ignored) {
             }
         } catch (Exception ignored) {
@@ -874,7 +901,213 @@ public class LocalNetworkPlugin extends Plugin {
         }
     }
 
-    private List<String> getLocalLanUrls(int port) {
+    private boolean isE2eePayload(JSONObject wsObj) {
+        if (wsObj == null) return false;
+        return wsObj.optBoolean("e2ee", false)
+            && wsObj.optInt("v", 0) == 1
+            && "AES-256-GCM".equals(wsObj.optString("alg", ""))
+            && "PBKDF2-SHA256".equals(wsObj.optString("kdf", ""))
+            && wsObj.optInt("iterations", 0) >= 10000
+            && !wsObj.optString("salt", "").isEmpty()
+            && !wsObj.optString("iv", "").isEmpty()
+            && !wsObj.optString("ciphertext", "").isEmpty();
+    }
+
+    private boolean isE2eeJsonString(String json) {
+        if (json == null || json.isEmpty()) return false;
+        try {
+            return isE2eePayload(new JSONObject(json));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private SSLContext getOrCreateTlsContext() throws Exception {
+        if (cachedSslContext != null) {
+            return cachedSslContext;
+        }
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048, secureRandom);
+        KeyPair keyPair = kpg.generateKeyPair();
+
+        byte[] certDer = buildSelfSignedX509Cert(keyPair);
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        X509Certificate cert = (X509Certificate) cf.generateCertificate(
+            new ByteArrayInputStream(certDer)
+        );
+
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+        StringBuilder fp = new StringBuilder(digest.length * 3);
+        for (int i = 0; i < digest.length; i++) {
+            if (i > 0) fp.append(':');
+            fp.append(String.format(Locale.US, "%02X", digest[i]));
+        }
+        this.tlsFingerprint256 = fp.toString();
+
+        char[] ksPass = createToken().toCharArray();
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        ks.load(null, null);
+        ks.setKeyEntry("inkpad-lan", keyPair.getPrivate(), ksPass, new Certificate[]{cert});
+
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(
+            KeyManagerFactory.getDefaultAlgorithm()
+        );
+        kmf.init(ks, ksPass);
+
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(kmf.getKeyManagers(), null, secureRandom);
+        this.cachedSslContext = sslContext;
+        return sslContext;
+    }
+
+    private byte[] buildSelfSignedX509Cert(KeyPair keyPair) throws Exception {
+        byte[] sha256RsaOid = new byte[]{
+            0x06, 0x09, 0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0b
+        };
+        byte[] sigAlgId = derWrap(0x30, derConcat(sha256RsaOid, new byte[]{0x05, 0x00}));
+
+        byte[] version = derWrap(0xa0, derWrap(0x02, new byte[]{0x02}));
+        BigInteger serial = new BigInteger(63, secureRandom).add(BigInteger.ONE);
+        byte[] serialDer = derWrap(0x02, serial.toByteArray());
+
+        byte[] cnOid = new byte[]{0x06, 0x03, 0x55, 0x04, 0x03};
+        byte[] cnVal = derWrap(0x0c, "InkPad Local Network".getBytes(StandardCharsets.UTF_8));
+        byte[] nameDer = derWrap(0x30, derWrap(0x31, derWrap(0x30, derConcat(cnOid, cnVal))));
+
+        SimpleDateFormat utcFmt = new SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US);
+        utcFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        long now = System.currentTimeMillis();
+        Date notBefore = new Date(now - 5L * 60L * 1000L);
+        Date notAfter = new Date(now + 365L * 24L * 60L * 60L * 1000L);
+        byte[] validityDer = derWrap(
+            0x30,
+            derConcat(
+                derWrap(0x17, utcFmt.format(notBefore).getBytes(StandardCharsets.US_ASCII)),
+                derWrap(0x17, utcFmt.format(notAfter).getBytes(StandardCharsets.US_ASCII))
+            )
+        );
+
+        byte[] spkiDer = keyPair.getPublic().getEncoded();
+
+        byte[] bcExt = derWrap(
+            0x30,
+            derConcat(
+                new byte[]{0x06, 0x03, 0x55, 0x1d, 0x13},
+                derWrap(0x04, derWrap(0x30, new byte[0]))
+            )
+        );
+        byte[] kuExt = derWrap(
+            0x30,
+            derConcat(
+                new byte[]{0x06, 0x03, 0x55, 0x1d, 0x0f},
+                new byte[]{0x01, 0x01, (byte) 0xff},
+                derWrap(0x04, new byte[]{0x03, 0x02, 0x05, (byte) 0xa0})
+            )
+        );
+        byte[] ekuExt = derWrap(
+            0x30,
+            derConcat(
+                new byte[]{0x06, 0x03, 0x55, 0x1d, 0x25},
+                derWrap(
+                    0x04,
+                    derWrap(
+                        0x30,
+                        new byte[]{0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01}
+                    )
+                )
+            )
+        );
+
+        ByteArrayOutputStream sanBuf = new ByteArrayOutputStream();
+        byte[] dnsLocal = derWrap(0x82, "localhost".getBytes(StandardCharsets.US_ASCII));
+        sanBuf.write(dnsLocal, 0, dnsLocal.length);
+        byte[] ipLoop = derWrap(0x87, new byte[]{127, 0, 0, 1});
+        sanBuf.write(ipLoop, 0, ipLoop.length);
+        for (String host : getLocalLanIpv4Hosts()) {
+            try {
+                byte[] addrBytes = InetAddress.getByName(host).getAddress();
+                if (addrBytes.length == 4) {
+                    byte[] entry = derWrap(0x87, addrBytes);
+                    sanBuf.write(entry, 0, entry.length);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        byte[] sanExt = derWrap(
+            0x30,
+            derConcat(
+                new byte[]{0x06, 0x03, 0x55, 0x1d, 0x11},
+                derWrap(0x04, derWrap(0x30, sanBuf.toByteArray()))
+            )
+        );
+
+        byte[] extensionsDer = derWrap(
+            0xa3,
+            derWrap(0x30, derConcat(bcExt, kuExt, ekuExt, sanExt))
+        );
+
+        byte[] tbsDer = derWrap(
+            0x30,
+            derConcat(
+                version,
+                serialDer,
+                sigAlgId,
+                nameDer,
+                validityDer,
+                nameDer,
+                spkiDer,
+                extensionsDer
+            )
+        );
+
+        Signature sig = Signature.getInstance("SHA256withRSA");
+        sig.initSign(keyPair.getPrivate(), secureRandom);
+        sig.update(tbsDer);
+        byte[] rawSig = sig.sign();
+
+        byte[] bitStr = new byte[rawSig.length + 1];
+        bitStr[0] = 0x00;
+        System.arraycopy(rawSig, 0, bitStr, 1, rawSig.length);
+
+        return derWrap(0x30, derConcat(tbsDer, sigAlgId, derWrap(0x03, bitStr)));
+    }
+
+    private static void writeDerLength(ByteArrayOutputStream out, int len) {
+        if (len < 128) {
+            out.write(len);
+        } else {
+            byte[] tmp = new byte[4];
+            int idx = 4;
+            int v = len;
+            while (v > 0) {
+                tmp[--idx] = (byte) (v & 0xff);
+                v >>>= 8;
+            }
+            int count = 4 - idx;
+            out.write(0x80 | count);
+            out.write(tmp, idx, count);
+        }
+    }
+
+    private static byte[] derWrap(int tag, byte[] content) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(content.length + 6);
+        out.write(tag);
+        writeDerLength(out, content.length);
+        out.write(content, 0, content.length);
+        return out.toByteArray();
+    }
+
+    private static byte[] derConcat(byte[]... parts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] p : parts) {
+            if (p != null) {
+                out.write(p, 0, p.length);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private List<String> getLocalLanIpv4Hosts() {
         List<String> preferred = new ArrayList<>();
         List<String> fallback = new ArrayList<>();
         try {
@@ -892,19 +1125,26 @@ public class LocalNetworkPlugin extends Plugin {
                     if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && addr.isSiteLocalAddress()) {
                         String host = addr.getHostAddress();
                         if (host.startsWith("169.254.")) continue;
-                        String url = "http://" + host + ":" + port;
                         if (name.startsWith("wlan") || name.startsWith("ap") || host.startsWith("192.168.")) {
-                            preferred.add(url);
+                            preferred.add(host);
                         } else {
-                            fallback.add(url);
+                            fallback.add(host);
                         }
                     }
                 }
             }
         } catch (Exception ignored) {
         }
-        List<String> urls = new ArrayList<>(preferred);
-        urls.addAll(fallback);
+        List<String> hosts = new ArrayList<>(preferred);
+        hosts.addAll(fallback);
+        return hosts;
+    }
+
+    private List<String> getLocalLanUrls(int port) {
+        List<String> urls = new ArrayList<>();
+        for (String host : getLocalLanIpv4Hosts()) {
+            urls.add("https://" + host + ":" + port);
+        }
         return urls;
     }
 
@@ -912,6 +1152,9 @@ public class LocalNetworkPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("isLanClient", false);
         ret.put("serverRunning", running);
+        ret.put("httpsEnabled", true);
+        ret.put("certFingerprint", running ? tlsFingerprint256 : "");
+        ret.put("e2ee", isE2eeJsonString(workspaceJson));
         ret.put("port", activePort);
         ret.put("hasPassword", passwordHash != null);
         ret.put("envLocked", false);

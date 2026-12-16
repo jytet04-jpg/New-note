@@ -1646,55 +1646,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     void refreshLanStatus();
   }, [refreshLanStatus]);
 
-  // Android Capacitor native listener for incoming remote LAN workspace updates
-  useEffect(() => {
-    const cap = getCapacitorLanPlugin();
-    if (!cap?.addListener) return;
-    let cancelled = false;
-    let removeFn: (() => Promise<void> | void) | null = null;
-    try {
-      const handleOrPromise = cap.addListener('workspaceUpdated', (data) => {
-        try {
-          const parsed = JSON.parse(data.workspaceJson) as DatabaseState;
-          if (parsed && Array.isArray(parsed.notes)) {
-            skipNextLanPushRef.current = true;
-            lastLanVersionRef.current = data.version;
-            setDb(parsed);
-            setLanLastSyncedAt(Date.now());
-          }
-        } catch {
-          // Ignore malformed payload
-        }
-      });
-      void Promise.resolve(handleOrPromise)
-        .then((handle) => {
-          if (cancelled) {
-            void handle?.remove?.();
-          } else if (handle?.remove) {
-            removeFn = handle.remove;
-          }
-        })
-        .catch(() => undefined);
-    } catch {
-      // Ignore listener registration errors on unsupported WebViews
-    }
-    return () => {
-      cancelled = true;
-      if (removeFn) {
-        try {
-          void removeFn();
-        } catch {
-          // Ignore cleanup errors
-        }
-      }
-    };
-  }, []);
-
   const encryptWorkspaceForLan = useCallback(
     async (state: DatabaseState): Promise<SharedLanWorkspace> => {
-      if (getCapacitorLanPlugin()) {
-        return state;
-      }
       const json = JSON.stringify(state);
       if (lanE2eeKeyRef.current) {
         return encryptE2eeWorkspaceWithKey(
@@ -1748,6 +1701,54 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     },
     []
   );
+
+  // Android Capacitor native listener for incoming remote LAN workspace updates
+  useEffect(() => {
+    const cap = getCapacitorLanPlugin();
+    if (!cap?.addListener) return;
+    let cancelled = false;
+    let removeFn: (() => Promise<void> | void) | null = null;
+    try {
+      const handleOrPromise = cap.addListener('workspaceUpdated', (data) => {
+        try {
+          const parsed = JSON.parse(data.workspaceJson) as SharedLanWorkspace;
+          void decryptWorkspaceFromLan(parsed)
+            .then((decrypted) => {
+              if (!cancelled && decrypted) {
+                skipNextLanPushRef.current = true;
+                lastLanVersionRef.current = data.version;
+                setDb(decrypted);
+                setLanLastSyncedAt(Date.now());
+              }
+            })
+            .catch(() => undefined);
+        } catch {
+          // Ignore malformed payload
+        }
+      });
+      void Promise.resolve(handleOrPromise)
+        .then((handle) => {
+          if (cancelled) {
+            void handle?.remove?.();
+          } else if (handle?.remove) {
+            removeFn = handle.remove;
+          }
+        })
+        .catch(() => undefined);
+    } catch {
+      // Ignore listener registration errors on unsupported WebViews
+    }
+    return () => {
+      cancelled = true;
+      if (removeFn) {
+        try {
+          void removeFn();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [decryptWorkspaceFromLan]);
 
   // Periodic polling for bidirectional sync while LAN sharing is active
   useEffect(() => {
@@ -1894,7 +1895,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const startHostLanServer = useCallback(
     async (password: string, port: number) => {
       const effectivePassphrase = password.trim() || lanE2eePassphraseRef.current || '';
-      if (!effectivePassphrase && !getCapacitorLanPlugin()) {
+      if (!effectivePassphrase) {
         throw new Error('LAN password is required for end-to-end encryption.');
       }
       lanE2eePassphraseRef.current = effectivePassphrase;
