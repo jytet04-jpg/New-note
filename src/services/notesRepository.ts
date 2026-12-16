@@ -7,8 +7,17 @@ import {
   NoteSortOrder,
   Tag,
 } from '../types/models';
+import {
+  decryptWithPassphrase,
+  encryptTextWithKey,
+  encryptWithPassphrase,
+  isEncryptedEnvelope,
+  VAULT_PBKDF2_ITERATIONS,
+} from './cryptoService';
 
 const DB_STORAGE_KEY = 'ls_notes_database_v1';
+const ENCRYPTED_VAULT_KEY = 'ls_notes_encrypted_vault_v1';
+const PLAIN_OPT_OUT_KEY = 'ls_notes_plain_opt_out_v1';
 const SETTINGS_STORAGE_KEY = 'ls_notes_settings_v1';
 
 export interface DatabaseState {
@@ -36,22 +45,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   trashRetentionDays: 30,
 };
 
-export function loadDatabaseState(): DatabaseState {
-  try {
-    const raw = localStorage.getItem(DB_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as DatabaseState;
-      return {
-        notes: Array.isArray(parsed.notes) ? parsed.notes : [],
-        notebooks: Array.isArray(parsed.notebooks) ? parsed.notebooks : [],
-        tags: Array.isArray(parsed.tags) ? parsed.tags : [],
-        history: Array.isArray(parsed.history) ? parsed.history : [],
-        nextId: typeof parsed.nextId === 'number' ? parsed.nextId : 1,
-      };
-    }
-  } catch {
-    // Fallback to clean DB
-  }
+export function createEmptyDatabaseState(): DatabaseState {
   return {
     notes: [],
     notebooks: [],
@@ -61,9 +55,135 @@ export function loadDatabaseState(): DatabaseState {
   };
 }
 
+function normalizeParsedDatabaseState(parsed: unknown): DatabaseState {
+  if (!parsed || typeof parsed !== 'object') {
+    return createEmptyDatabaseState();
+  }
+  const candidate = parsed as Partial<DatabaseState>;
+  return {
+    notes: Array.isArray(candidate.notes) ? candidate.notes : [],
+    notebooks: Array.isArray(candidate.notebooks) ? candidate.notebooks : [],
+    tags: Array.isArray(candidate.tags) ? candidate.tags : [],
+    history: Array.isArray(candidate.history) ? candidate.history : [],
+    nextId: typeof candidate.nextId === 'number' ? candidate.nextId : 1,
+  };
+}
+
+export function hasEncryptedVault(): boolean {
+  try {
+    const raw = localStorage.getItem(ENCRYPTED_VAULT_KEY);
+    if (!raw) return false;
+    return isEncryptedEnvelope(JSON.parse(raw));
+  } catch {
+    return false;
+  }
+}
+
+export function isPlainOptOutSet(): boolean {
+  try {
+    return localStorage.getItem(PLAIN_OPT_OUT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setPlainOptOut(value: boolean): void {
+  try {
+    if (value) {
+      localStorage.setItem(PLAIN_OPT_OUT_KEY, '1');
+    } else {
+      localStorage.removeItem(PLAIN_OPT_OUT_KEY);
+    }
+  } catch {
+    // Ignore storage issues safely
+  }
+}
+
+export function loadDatabaseState(): DatabaseState {
+  try {
+    const raw = localStorage.getItem(DB_STORAGE_KEY);
+    if (raw) {
+      return normalizeParsedDatabaseState(JSON.parse(raw));
+    }
+  } catch {
+    // Fallback to clean DB
+  }
+  return createEmptyDatabaseState();
+}
+
 export function saveDatabaseState(state: DatabaseState): void {
   try {
     localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota issues safely
+  }
+}
+
+export async function createEncryptedVault(
+  state: DatabaseState,
+  passphrase: string
+): Promise<{ key: Uint8Array; saltBase64: string }> {
+  const { envelope, key, saltBase64 } = await encryptWithPassphrase(
+    JSON.stringify(state),
+    passphrase
+  );
+  localStorage.setItem(ENCRYPTED_VAULT_KEY, JSON.stringify(envelope));
+  localStorage.removeItem(DB_STORAGE_KEY);
+  localStorage.removeItem(PLAIN_OPT_OUT_KEY);
+  return { key, saltBase64 };
+}
+
+export async function loadEncryptedVault(
+  passphrase: string
+): Promise<{ state: DatabaseState; key: Uint8Array; saltBase64: string }> {
+  const raw = localStorage.getItem(ENCRYPTED_VAULT_KEY);
+  if (!raw) {
+    throw new Error('Encrypted vault not found.');
+  }
+  let parsedEnvelope: unknown;
+  try {
+    parsedEnvelope = JSON.parse(raw);
+  } catch {
+    throw new Error('Encrypted vault data is corrupted.');
+  }
+  if (!isEncryptedEnvelope(parsedEnvelope)) {
+    throw new Error('Encrypted vault format is invalid.');
+  }
+
+  let plaintext: string;
+  let key: Uint8Array;
+  let saltBase64: string;
+  try {
+    const decrypted = await decryptWithPassphrase(parsedEnvelope, passphrase);
+    plaintext = decrypted.plaintext;
+    key = decrypted.key;
+    saltBase64 = decrypted.saltBase64;
+  } catch {
+    throw new Error('Incorrect master password.');
+  }
+
+  try {
+    const state = normalizeParsedDatabaseState(JSON.parse(plaintext));
+    return { state, key, saltBase64 };
+  } catch {
+    throw new Error('Decrypted vault payload is invalid.');
+  }
+}
+
+export function saveEncryptedVaultWithKey(
+  state: DatabaseState,
+  key: Uint8Array,
+  saltBase64: string
+): void {
+  try {
+    const envelope = encryptTextWithKey(
+      JSON.stringify(state),
+      key,
+      saltBase64,
+      VAULT_PBKDF2_ITERATIONS
+    );
+    localStorage.setItem(ENCRYPTED_VAULT_KEY, JSON.stringify(envelope));
+    localStorage.removeItem(DB_STORAGE_KEY);
   } catch {
     // Ignore storage quota issues safely
   }

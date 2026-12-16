@@ -5,6 +5,7 @@ import {
   Download,
   FileText,
   Folder,
+  Lock,
   Network,
   Pin,
   Settings,
@@ -39,6 +40,8 @@ export function Sidebar({ mobileOpen, onCloseMobile, onNavigate }: SidebarProps)
     setTagFilter,
     lanStatus,
     isLanClient,
+    vaultEncrypted,
+    lockVaultNow,
   } = useNotes();
 
   const accent = settings.accentColorHex || '#7C4DFF';
@@ -182,6 +185,22 @@ export function Sidebar({ mobileOpen, onCloseMobile, onNavigate }: SidebarProps)
           );
         })}
       </nav>
+
+      {!isLanClient && vaultEncrypted && (
+        <div className="border-t border-[#E0D7F4] dark:border-[#362F4A] p-3">
+          <button
+            type="button"
+            onClick={() => {
+              lockVaultNow();
+              onCloseMobile();
+            }}
+            className="w-full flex items-center gap-2.5 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2.5 text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD] hover:text-[#1C1833] dark:hover:text-white hover:bg-[#EDE7F6] dark:hover:bg-[#282046] transition-colors"
+          >
+            <Lock className="h-4 w-4 text-[#7C4DFF] shrink-0" />
+            <span>Lock Local Vault</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 

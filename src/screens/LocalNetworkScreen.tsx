@@ -51,6 +51,7 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [copiedFingerprint, setCopiedFingerprint] = useState(false);
 
   useEffect(() => {
     if (lanStatus?.port) {
@@ -73,6 +74,17 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
       window.setTimeout(() => setCopiedUrl(null), 2000);
     } catch {
       emitToast(url);
+    }
+  };
+
+  const handleCopyFingerprint = async (fp: string) => {
+    try {
+      await navigator.clipboard.writeText(fp);
+      setCopiedFingerprint(true);
+      emitToast('Copied SHA-256 certificate fingerprint');
+      window.setTimeout(() => setCopiedFingerprint(false), 2000);
+    } catch {
+      emitToast(fp);
     }
   };
 
@@ -234,10 +246,32 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                     Connected to Host InkPad Workspace
                   </h2>
                   <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
-                    Changes you make here are synced directly with the host device over your local Wi-Fi network.
+                    Changes you make here are encrypted in your browser (AES-256-GCM) and synced over HTTPS on your local Wi-Fi network.
                   </p>
                 </div>
               </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-700 dark:text-emerald-300">
+                  <Lock className="h-3.5 w-3.5" />
+                  HTTPS (TLS) Active
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#EDE7F6] dark:bg-[#282046] px-2.5 py-1 font-semibold text-[#5E35B1] dark:text-[#D1C4E9]">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  AES-256-GCM End-to-End Encrypted
+                </span>
+              </div>
+
+              {lanStatus?.certFingerprint && (
+                <div className="rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] p-3 text-xs space-y-1">
+                  <div className="font-semibold text-[#4A4458] dark:text-[#C8C0DD]">
+                    Host HTTPS SHA-256 Fingerprint
+                  </div>
+                  <div className="font-mono text-[11px] break-all text-[#1C1833] dark:text-[#F0EBF9]">
+                    {lanStatus.certFingerprint}
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[#F8F6FC] dark:bg-[#1E1835] px-4 py-3 text-xs text-[#4A4458] dark:text-[#C8C0DD]">
                 <span className="tabular-nums font-semibold">
@@ -330,13 +364,13 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                     <div>
                       <h2 className="font-display text-base font-bold">
                         {serverRunning
-                          ? 'Running on Local Network (Password Protected)'
-                          : 'Share InkPad Over Local Wi-Fi'}
+                          ? 'Running Over HTTPS + End-to-End Encryption'
+                          : 'Share InkPad Over Local Wi-Fi (HTTPS + E2EE)'}
                       </h2>
                       <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
                         {serverRunning
-                          ? 'Other devices on the same Wi-Fi can open one of the addresses below and enter your password.'
-                          : 'Start a password-protected local server so your phone, tablet, or computer on the same Wi-Fi can access InkPad.'}
+                          ? 'Other devices on the same Wi-Fi can open one of the HTTPS addresses below and decrypt notes with your password.'
+                          : 'Start a TLS-encrypted local server with AES-256-GCM end-to-end encryption so your devices on the same Wi-Fi can sync securely.'}
                       </p>
                     </div>
                   </div>
@@ -355,9 +389,20 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                 </div>
 
                 {serverRunning && (
-                  <div className="space-y-2.5 pt-1">
+                  <div className="space-y-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-700 dark:text-emerald-300">
+                        <Lock className="h-3.5 w-3.5" />
+                        HTTPS (TLS) Active
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#EDE7F6] dark:bg-[#282046] px-2.5 py-1 font-semibold text-[#5E35B1] dark:text-[#D1C4E9]">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        AES-256-GCM E2EE Active
+                      </span>
+                    </div>
+
                     <div className="text-xs font-semibold uppercase tracking-wider text-[#4A4458] dark:text-[#C8C0DD]">
-                      Local Network Addresses
+                      Local Network HTTPS Addresses
                     </div>
                     {lanStatus?.urls && lanStatus.urls.length > 0 ? (
                       <div className="space-y-2">
@@ -394,12 +439,42 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                           </div>
                         ))}
                         <p className="text-[11px] text-[#4A4458] dark:text-[#C8C0DD]">
-                          Open with <span className="font-mono font-semibold">http://</span> (not <span className="font-mono">https://</span>) on devices connected to the same Wi-Fi.
+                          Open with <span className="font-mono font-semibold">https://</span> on devices connected to the same Wi-Fi. On first connection, verify the SHA-256 fingerprint below before accepting the local certificate warning.
                         </p>
                       </div>
                     ) : (
                       <div className="rounded-xl border border-amber-300/60 dark:border-amber-800/50 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
                         No Wi-Fi/LAN IPv4 interface detected yet. Connect to a Wi-Fi network and press Refresh.
+                      </div>
+                    )}
+
+                    {lanStatus?.certFingerprint && (
+                      <div className="rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] p-3.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#4A4458] dark:text-[#C8C0DD]">
+                            TLS Certificate SHA-256 Fingerprint (Anti-MITM Verification)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyFingerprint(lanStatus.certFingerprint!)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#282046] px-2 py-1 text-[11px] font-semibold hover:opacity-90 shrink-0"
+                          >
+                            {copiedFingerprint ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-500" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="font-mono text-[11px] break-all text-[#1C1833] dark:text-[#F0EBF9]">
+                          {lanStatus.certFingerprint}
+                        </div>
                       </div>
                     )}
 
@@ -430,7 +505,7 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                     Access Password & Port
                   </h3>
                   <p className="text-xs text-[#4A4458] dark:text-[#C8C0DD] mb-4">
-                    Unauthorized devices without this password will be blocked at the lock screen.
+                    This password both authenticates remote devices over HTTPS and derives the AES-256-GCM end-to-end encryption key for synced notes.
                   </p>
 
                   <form onSubmit={handleStartServer} className="space-y-4">

@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import selfsigned from 'selfsigned';
 import { createServer as createViteServer } from 'vite';
 import type { ViteDevServer } from 'vite';
 
@@ -27,12 +29,31 @@ interface RateLimitRecord {
   resetAt: number;
 }
 
-interface WorkspacePayload {
+interface PlainWorkspacePayload {
   notes: unknown[];
   notebooks: unknown[];
   tags: unknown[];
   history: unknown[];
   nextId: number;
+}
+
+interface E2eeWorkspaceEnvelope {
+  e2ee: true;
+  v: 1;
+  alg: 'AES-256-GCM';
+  kdf: 'PBKDF2-SHA256';
+  iterations: number;
+  salt: string;
+  iv: string;
+  ciphertext: string;
+}
+
+type SharedWorkspacePayload = PlainWorkspacePayload | E2eeWorkspaceEnvelope;
+
+interface TlsCredentials {
+  key: string;
+  cert: string;
+  fingerprint256: string;
 }
 
 const PRIMARY_PORT = Number(process.env.INKPAD_PORT || 3000);
@@ -51,11 +72,12 @@ let envPasswordRecord: PasswordRecord | null = ENV_PASSCODE
   : null;
 let claimedPasswordRecord: PasswordRecord | null = null;
 
-let lanServer: http.Server | null = null;
+let lanServer: https.Server | http.Server | null = null;
 let lanRunning = false;
 let lanPort = DEFAULT_LAN_PORT;
+let lanTlsCredentials: TlsCredentials | null = null;
 let workspaceVersion = 1;
-let sharedWorkspace: WorkspacePayload = {
+let sharedWorkspace: SharedWorkspacePayload = {
   notes: [],
   notebooks: [],
   tags: [],
@@ -188,24 +210,116 @@ function requireHostAuth(req: Request, res: Response, next: NextFunction): void 
   next();
 }
 
-function getLanUrls(port: number): string[] {
+function getLanIpv4Addresses(): string[] {
   const nets = os.networkInterfaces();
-  const urls: string[] = [];
+  const ips: string[] = [];
   for (const name of Object.keys(nets)) {
     const addrs = nets[name] || [];
     for (const net of addrs) {
       if (net.family === 'IPv4' && !net.internal && !net.address.startsWith('169.254.')) {
-        urls.push(`http://${net.address}:${port}`);
+        ips.push(net.address);
       }
     }
   }
+  return ips;
+}
+
+function getLanUrls(port: number, protocol: 'http' | 'https' = 'https'): string[] {
+  const ips = getLanIpv4Addresses();
+  const urls = ips.map((ip) => `${protocol}://${ip}:${port}`);
   if (urls.length === 0) {
-    urls.push(`http://127.0.0.1:${port}`);
+    urls.push(`${protocol}://127.0.0.1:${port}`);
   }
   return urls;
 }
 
-function validateWorkspacePayload(body: unknown): WorkspacePayload | null {
+function computeCertFingerprint(certPem: string): string {
+  try {
+    return new crypto.X509Certificate(certPem).fingerprint256;
+  } catch {
+    return '';
+  }
+}
+
+async function resolveTlsCredentials(
+  customKeyPath?: string,
+  customCertPath?: string
+): Promise<TlsCredentials> {
+  const keyPath = (customKeyPath || '').trim();
+  const certPath = (customCertPath || '').trim();
+  if (keyPath && certPath && fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+    const key = fs.readFileSync(keyPath, 'utf8');
+    const cert = fs.readFileSync(certPath, 'utf8');
+    return {
+      key,
+      cert,
+      fingerprint256: computeCertFingerprint(cert),
+    };
+  }
+
+  const lanIps = getLanIpv4Addresses();
+  const altNames: Array<{ type: 2; value: string } | { type: 7; ip: string }> = [
+    { type: 2, value: 'localhost' },
+    { type: 7, ip: '127.0.0.1' },
+    ...lanIps.map((ip) => ({ type: 7 as const, ip })),
+  ];
+
+  const pems = await selfsigned.generate(
+    [{ name: 'commonName', value: 'InkPad Local Network' }],
+    {
+      keyType: 'ec',
+      curve: 'P-256',
+      algorithm: 'sha256',
+      notAfterDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+      extensions: [
+        { name: 'basicConstraints', cA: false },
+        { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+        { name: 'extKeyUsage', serverAuth: true },
+        { name: 'subjectAltName', altNames },
+      ],
+    }
+  );
+
+  return {
+    key: pems.private,
+    cert: pems.cert,
+    fingerprint256: computeCertFingerprint(pems.cert),
+  };
+}
+
+function isE2eePayload(payload: unknown): payload is E2eeWorkspaceEnvelope {
+  if (!payload || typeof payload !== 'object') return false;
+  const candidate = payload as Record<string, unknown>;
+  return (
+    candidate.e2ee === true &&
+    candidate.v === 1 &&
+    candidate.alg === 'AES-256-GCM' &&
+    candidate.kdf === 'PBKDF2-SHA256' &&
+    typeof candidate.iterations === 'number' &&
+    Number.isFinite(candidate.iterations) &&
+    candidate.iterations >= 10000 &&
+    typeof candidate.salt === 'string' &&
+    candidate.salt.length > 0 &&
+    typeof candidate.iv === 'string' &&
+    candidate.iv.length > 0 &&
+    typeof candidate.ciphertext === 'string' &&
+    candidate.ciphertext.length > 0
+  );
+}
+
+function validateWorkspacePayload(body: unknown): SharedWorkspacePayload | null {
+  if (isE2eePayload(body)) {
+    return {
+      e2ee: true,
+      v: 1,
+      alg: 'AES-256-GCM',
+      kdf: 'PBKDF2-SHA256',
+      iterations: body.iterations,
+      salt: body.salt,
+      iv: body.iv,
+      ciphertext: body.ciphertext,
+    };
+  }
   if (!body || typeof body !== 'object') return null;
   const candidate = body as Record<string, unknown>;
   if (
@@ -294,14 +408,25 @@ async function startDedicatedLanServer(
   }
 
   const lanApp = express();
-  lanApp.use(express.json({ limit: '10mb' }));
+  lanApp.use(express.json({ limit: '25mb' }));
+
+  if (!lanTlsCredentials) {
+    lanTlsCredentials = await resolveTlsCredentials(
+      process.env.LAN_TLS_KEY_PATH,
+      process.env.LAN_TLS_CERT_PATH
+    );
+  }
+  const activeTls = lanTlsCredentials;
 
   lanApp.get('/api/lan/mode', (_req, res) => {
     res.json({
       isLanClient: true,
       serverRunning: true,
+      httpsEnabled: true,
+      certFingerprint: activeTls.fingerprint256,
+      e2ee: isE2eePayload(sharedWorkspace),
       port,
-      urls: getLanUrls(port),
+      urls: getLanUrls(port, 'https'),
       hasPassword: true,
       envLocked: Boolean(envPasswordRecord),
       activeClients: getActiveClientCount(),
@@ -334,6 +459,9 @@ async function startDedicatedLanServer(
       role: 'CLIENT',
       workspace: sharedWorkspace,
       version: workspaceVersion,
+      httpsEnabled: true,
+      certFingerprint: activeTls.fingerprint256,
+      e2ee: isE2eePayload(sharedWorkspace),
     });
   });
 
@@ -366,7 +494,10 @@ async function startDedicatedLanServer(
   await mountStaticOrVite(lanApp, viteDev);
 
   await new Promise<void>((resolve, reject) => {
-    const srv = http.createServer(lanApp);
+    const srv = https.createServer(
+      { key: activeTls.key, cert: activeTls.cert },
+      lanApp
+    );
     const onError = (err: Error) => {
       srv.removeListener('listening', onListening);
       reject(err);
@@ -400,7 +531,7 @@ async function stopDedicatedLanServer(): Promise<void> {
 async function bootstrap(): Promise<void> {
   const isProd = process.env.NODE_ENV === 'production';
   const primaryApp = express();
-  primaryApp.use(express.json({ limit: '10mb' }));
+  primaryApp.use(express.json({ limit: '25mb' }));
 
   let viteDev: ViteDevServer | null = null;
   if (!isProd) {
@@ -419,8 +550,11 @@ async function bootstrap(): Promise<void> {
     res.json({
       isLanClient: false,
       serverRunning: lanRunning,
+      httpsEnabled: true,
+      certFingerprint: lanRunning ? lanTlsCredentials?.fingerprint256 || null : null,
+      e2ee: isE2eePayload(sharedWorkspace),
       port: lanPort,
-      urls: lanRunning ? getLanUrls(lanPort) : [],
+      urls: lanRunning ? getLanUrls(lanPort, 'https') : [],
       hasPassword: Boolean(getActivePasswordRecord()),
       envLocked: Boolean(envPasswordRecord),
       hostAuthenticated: Boolean(session && session.role === 'HOST'),
@@ -454,8 +588,11 @@ async function bootstrap(): Promise<void> {
       token,
       role: 'HOST',
       serverRunning: lanRunning,
+      httpsEnabled: true,
+      certFingerprint: lanRunning ? lanTlsCredentials?.fingerprint256 || null : null,
+      e2ee: isE2eePayload(sharedWorkspace),
       port: lanPort,
-      urls: lanRunning ? getLanUrls(lanPort) : [],
+      urls: lanRunning ? getLanUrls(lanPort, 'https') : [],
       activeClients: getActiveClientCount(),
       clients: listConnectedClients(),
       workspaceVersion,
@@ -516,8 +653,11 @@ async function bootstrap(): Promise<void> {
         ok: true,
         token: issuedToken,
         serverRunning: true,
+        httpsEnabled: true,
+        certFingerprint: lanTlsCredentials?.fingerprint256 || null,
+        e2ee: isE2eePayload(sharedWorkspace),
         port: lanPort,
-        urls: getLanUrls(lanPort),
+        urls: getLanUrls(lanPort, 'https'),
         activeClients: getActiveClientCount(),
         clients: listConnectedClients(),
         workspaceVersion,
@@ -539,6 +679,8 @@ async function bootstrap(): Promise<void> {
     res.json({
       ok: true,
       serverRunning: false,
+      httpsEnabled: true,
+      certFingerprint: null,
       urls: [],
       activeClients: 0,
     });
@@ -591,9 +733,28 @@ async function bootstrap(): Promise<void> {
 
   await mountStaticOrVite(primaryApp, viteDev);
 
-  primaryApp.listen(PRIMARY_PORT, '0.0.0.0', () => {
-    console.log(`InkPad server listening on http://0.0.0.0:${PRIMARY_PORT}`);
-  });
+  const usePrimaryHttps =
+    process.env.LOCAL_HTTPS === 'true' ||
+    Boolean((process.env.TLS_KEY_PATH || '').trim() && (process.env.TLS_CERT_PATH || '').trim());
+
+  if (usePrimaryHttps) {
+    const primaryTls = await resolveTlsCredentials(
+      process.env.TLS_KEY_PATH,
+      process.env.TLS_CERT_PATH
+    );
+    https
+      .createServer({ key: primaryTls.key, cert: primaryTls.cert }, primaryApp)
+      .listen(PRIMARY_PORT, '0.0.0.0', () => {
+        console.log(`InkPad HTTPS server listening on https://0.0.0.0:${PRIMARY_PORT}`);
+        if (primaryTls.fingerprint256) {
+          console.log(`TLS SHA-256 Fingerprint: ${primaryTls.fingerprint256}`);
+        }
+      });
+  } else {
+    primaryApp.listen(PRIMARY_PORT, '0.0.0.0', () => {
+      console.log(`InkPad server listening on http://0.0.0.0:${PRIMARY_PORT}`);
+    });
+  }
 }
 
 bootstrap().catch((err) => {

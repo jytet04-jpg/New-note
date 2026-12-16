@@ -45,14 +45,14 @@ export function LanAuthGate() {
 
           <div className="inline-flex items-center gap-1.5 rounded-full bg-[#EDE7F6] dark:bg-[#282046] px-3 py-1 text-xs font-semibold text-[#5E35B1] dark:text-[#D1C4E9] mb-3">
             <Wifi className="h-3.5 w-3.5" />
-            <span>InkPad Local Network</span>
+            <span>HTTPS · End-to-End Encrypted</span>
           </div>
 
           <h1 className="font-display text-xl font-bold tracking-tight">
             Password Required
           </h1>
           <p className="mt-1.5 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
-            This InkPad workspace is protected on the local network. Enter the access password set on the host device to continue.
+            This InkPad workspace is protected over HTTPS with AES-256-GCM end-to-end encryption. Enter the access password set on the host device to unlock and decrypt notes.
           </p>
         </div>
 

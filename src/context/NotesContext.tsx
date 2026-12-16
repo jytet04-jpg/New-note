@@ -21,16 +21,30 @@ import {
 } from '../types/models';
 import {
   appendHistorySnapshot,
+  createEmptyDatabaseState,
+  createEncryptedVault,
   DatabaseState,
   deleteNotebooksBatchWithActionInState,
   deleteNotebookWithActionInState,
+  hasEncryptedVault,
+  isPlainOptOutSet,
   loadDatabaseState,
+  loadEncryptedVault,
   loadSettings,
   purgeOldTrashFromState,
   saveDatabaseState,
+  saveEncryptedVaultWithKey,
   saveSettings,
+  setPlainOptOut,
   sortNotesList,
 } from '../services/notesRepository';
+import {
+  decryptTextWithKey,
+  decryptWithPassphrase,
+  encryptE2eeWorkspace,
+  encryptE2eeWorkspaceWithKey,
+  isE2eeWorkspaceEnvelope,
+} from '../services/cryptoService';
 import {
   buildMigrationSampleMarkdown,
   ParsedImportBundle,
@@ -46,11 +60,35 @@ import {
   pullLanWorkspace,
   pushLanWorkspace,
   revokeAllLanSessions,
+  SharedLanWorkspace,
   startLanServer,
   stopLanServer,
   updateLanPassword,
 } from '../services/lanShareService';
 import { pickNextNotebookColor } from '../constants/theme';
+
+export type VaultMode = 'checking' | 'setup' | 'locked' | 'unlocked';
+
+function hydrateDatabaseState(raw: DatabaseState): DatabaseState {
+  const loaded = purgeOldTrashFromState(raw, 30);
+  if (loaded.notebooks.length === 0 || loaded.notes.length === 0) {
+    return loaded;
+  }
+  const nbById = new Map<number, Notebook>();
+  loaded.notebooks.forEach((nb) => nbById.set(nb.id, nb));
+  let changed = false;
+  const syncedNotes = loaded.notes.map((n) => {
+    if (n.notebookId !== null) {
+      const nb = nbById.get(n.notebookId);
+      if (nb && nb.colorHex && n.colorHex !== nb.colorHex) {
+        changed = true;
+        return { ...n, colorHex: nb.colorHex, notebookName: nb.name };
+      }
+    }
+    return n;
+  });
+  return changed ? { ...loaded, notes: syncedNotes } : loaded;
+}
 
 interface NotesContextValue {
   settings: AppSettings;
@@ -144,30 +182,32 @@ interface NotesContextValue {
   changeHostLanPassword: (newPassword: string) => Promise<void>;
   revokeAllLanClients: () => Promise<void>;
   syncLanNow: () => Promise<void>;
+  vaultMode: VaultMode;
+  vaultEncrypted: boolean;
+  existingPlaintextCount: number;
+  unlockVault: (password: string) => Promise<void>;
+  setupVaultEncryption: (password: string) => Promise<void>;
+  changeVaultPassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  skipVaultSetup: () => void;
+  lockVaultNow: () => void;
 }
 
 const NotesContext = createContext<NotesContextValue | null>(null);
 
 export function NotesProvider({ children }: { children: React.ReactNode }) {
+  const [vaultEncrypted, setVaultEncrypted] = useState<boolean>(() => hasEncryptedVault());
+  const [vaultMode, setVaultMode] = useState<VaultMode>('checking');
+  const vaultKeyRef = useRef<{ key: Uint8Array; saltBase64: string } | null>(null);
+  const vaultEncryptedRef = useRef<boolean>(vaultEncrypted);
+  vaultEncryptedRef.current = vaultEncrypted;
+  const vaultModeRef = useRef<VaultMode>(vaultMode);
+  vaultModeRef.current = vaultMode;
+
   const [db, setDb] = useState<DatabaseState>(() => {
-    const loaded = purgeOldTrashFromState(loadDatabaseState(), 30);
-    if (loaded.notebooks.length === 0 || loaded.notes.length === 0) {
-      return loaded;
+    if (hasEncryptedVault()) {
+      return createEmptyDatabaseState();
     }
-    const nbById = new Map<number, Notebook>();
-    loaded.notebooks.forEach((nb) => nbById.set(nb.id, nb));
-    let changed = false;
-    const syncedNotes = loaded.notes.map((n) => {
-      if (n.notebookId !== null) {
-        const nb = nbById.get(n.notebookId);
-        if (nb && nb.colorHex && n.colorHex !== nb.colorHex) {
-          changed = true;
-          return { ...n, colorHex: nb.colorHex, notebookName: nb.name };
-        }
-      }
-      return n;
-    });
-    return changed ? { ...loaded, notes: syncedNotes } : loaded;
+    return hydrateDatabaseState(loadDatabaseState());
   });
   const nextIdRef = useRef<number>(db.nextId);
   useEffect(() => {
@@ -191,7 +231,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
   );
 
-  // Local Network (LAN) sharing & sync state (Bearer token strictly kept in memory only)
+  // Local Network (LAN) sharing & E2EE state (tokens & derived keys strictly kept in memory only)
   const [lanModeReady, setLanModeReady] = useState(() => Boolean(getCapacitorLanPlugin()));
   const [isLanClient, setIsLanClient] = useState(false);
   const [lanClientUnlocked, setLanClientUnlocked] = useState(false);
@@ -200,6 +240,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const [lanLastSyncedAt, setLanLastSyncedAt] = useState<number | null>(null);
   const lastLanVersionRef = useRef<number>(0);
   const skipNextLanPushRef = useRef<boolean>(false);
+  const lanE2eePassphraseRef = useRef<string | null>(null);
+  const lanE2eeKeyRef = useRef<{ key: Uint8Array; saltBase64: string } | null>(null);
   const dbRef = useRef<DatabaseState>(db);
   dbRef.current = db;
   const sectionHistoryRef = useRef<NavSection[]>([]);
@@ -210,12 +252,83 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
 
-  // Sync database state to localStorage ONLY on host (never write host notes into remote LAN client storage)
+  // Resolve initial local vault lock/setup state once LAN role is determined
   useEffect(() => {
-    if (lanModeReady && !isLanClient) {
-      saveDatabaseState(db);
+    if (!lanModeReady) return;
+    if (isLanClient) {
+      setVaultMode('unlocked');
+      return;
     }
-  }, [db, lanModeReady, isLanClient]);
+    if (vaultKeyRef.current) {
+      setVaultEncrypted(true);
+      setVaultMode('unlocked');
+      return;
+    }
+    if (hasEncryptedVault()) {
+      setVaultEncrypted(true);
+      setVaultMode('locked');
+      return;
+    }
+    if (isPlainOptOutSet()) {
+      setVaultEncrypted(false);
+      setVaultMode('unlocked');
+      return;
+    }
+    setVaultEncrypted(false);
+    setVaultMode('setup');
+  }, [lanModeReady, isLanClient]);
+
+  const flushLocalPersistence = useCallback(() => {
+    if (!lanModeReady || isLanClient || vaultModeRef.current !== 'unlocked') {
+      return;
+    }
+    if (vaultEncryptedRef.current) {
+      if (vaultKeyRef.current) {
+        saveEncryptedVaultWithKey(
+          dbRef.current,
+          vaultKeyRef.current.key,
+          vaultKeyRef.current.saltBase64
+        );
+      }
+      return;
+    }
+    saveDatabaseState(dbRef.current);
+  }, [lanModeReady, isLanClient]);
+
+  // Persist database state locally ONLY on host when unlocked (encrypted vault or explicit plaintext opt-out)
+  useEffect(() => {
+    if (!lanModeReady || isLanClient || vaultMode !== 'unlocked') return;
+    if (vaultEncrypted) {
+      if (!vaultKeyRef.current) return;
+      const timer = window.setTimeout(() => {
+        if (vaultKeyRef.current) {
+          saveEncryptedVaultWithKey(
+            dbRef.current,
+            vaultKeyRef.current.key,
+            vaultKeyRef.current.saltBase64
+          );
+        }
+      }, 150);
+      return () => window.clearTimeout(timer);
+    }
+    saveDatabaseState(db);
+  }, [db, lanModeReady, isLanClient, vaultMode, vaultEncrypted]);
+
+  // Flush pending encrypted vault save before tab hides/unloads
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLocalPersistence();
+      }
+    };
+    window.addEventListener('pagehide', flushLocalPersistence);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushLocalPersistence);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [flushLocalPersistence]);
 
   // Listen to OS color scheme
   useEffect(() => {
@@ -1577,6 +1690,65 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  const encryptWorkspaceForLan = useCallback(
+    async (state: DatabaseState): Promise<SharedLanWorkspace> => {
+      if (getCapacitorLanPlugin()) {
+        return state;
+      }
+      const json = JSON.stringify(state);
+      if (lanE2eeKeyRef.current) {
+        return encryptE2eeWorkspaceWithKey(
+          json,
+          lanE2eeKeyRef.current.key,
+          lanE2eeKeyRef.current.saltBase64
+        );
+      }
+      if (lanE2eePassphraseRef.current) {
+        const { envelope, key, saltBase64 } = await encryptE2eeWorkspace(
+          json,
+          lanE2eePassphraseRef.current
+        );
+        lanE2eeKeyRef.current = { key, saltBase64 };
+        return envelope;
+      }
+      return state;
+    },
+    []
+  );
+
+  const decryptWorkspaceFromLan = useCallback(
+    async (payload: SharedLanWorkspace): Promise<DatabaseState | null> => {
+      if (isE2eeWorkspaceEnvelope(payload)) {
+        let plaintext: string;
+        if (lanE2eeKeyRef.current && payload.salt === lanE2eeKeyRef.current.saltBase64) {
+          plaintext = decryptTextWithKey(payload, lanE2eeKeyRef.current.key);
+        } else if (lanE2eePassphraseRef.current) {
+          const decrypted = await decryptWithPassphrase(
+            payload,
+            lanE2eePassphraseRef.current
+          );
+          lanE2eeKeyRef.current = {
+            key: decrypted.key,
+            saltBase64: decrypted.saltBase64,
+          };
+          plaintext = decrypted.plaintext;
+        } else {
+          throw new Error('LAN passphrase required to decrypt workspace');
+        }
+        const parsed = JSON.parse(plaintext) as DatabaseState;
+        if (parsed && Array.isArray(parsed.notes)) {
+          return hydrateDatabaseState(parsed);
+        }
+        return null;
+      }
+      if (payload && typeof payload === 'object' && Array.isArray(payload.notes)) {
+        return hydrateDatabaseState(payload);
+      }
+      return null;
+    },
+    []
+  );
+
   // Periodic polling for bidirectional sync while LAN sharing is active
   useEffect(() => {
     const activeSync =
@@ -1585,42 +1757,64 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
     if (!activeSync || !lanToken) return;
 
+    let cancelled = false;
     const timer = window.setInterval(async () => {
       try {
         const status = await fetchLanMode(lanToken);
+        if (cancelled) return;
         setLanStatus(status);
         if (status.workspaceVersion > lastLanVersionRef.current) {
           if (isLanClient || !getCapacitorLanPlugin()) {
             const pulled = await pullLanWorkspace(lanToken);
+            if (cancelled) return;
             if (pulled.version > lastLanVersionRef.current && pulled.workspace) {
-              skipNextLanPushRef.current = true;
-              lastLanVersionRef.current = pulled.version;
-              setDb(pulled.workspace);
-              setLanLastSyncedAt(Date.now());
+              const decrypted = await decryptWorkspaceFromLan(pulled.workspace);
+              if (cancelled || !decrypted) return;
+              if (pulled.version > lastLanVersionRef.current) {
+                skipNextLanPushRef.current = true;
+                lastLanVersionRef.current = pulled.version;
+                setDb(decrypted);
+                setLanLastSyncedAt(Date.now());
+              }
             }
           }
         }
       } catch (err) {
+        if (cancelled) return;
         const msg = err instanceof Error ? err.message : '';
         if (msg.includes('401') || msg.toLowerCase().includes('authentication')) {
           setLanToken(null);
+          lanE2eePassphraseRef.current = null;
+          lanE2eeKeyRef.current = null;
           if (isLanClient) {
             setLanClientUnlocked(false);
-            setDb({ notes: [], notebooks: [], tags: [], history: [], nextId: 1 });
+            setDb(createEmptyDatabaseState());
             emitToastRef.current('Local network session disconnected');
           }
         }
       }
     }, 3000);
 
-    return () => window.clearInterval(timer);
-  }, [isLanClient, lanClientUnlocked, lanStatus?.serverRunning, lanToken]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    isLanClient,
+    lanClientUnlocked,
+    lanStatus?.serverRunning,
+    lanToken,
+    decryptWorkspaceFromLan,
+  ]);
 
-  // Debounced push of local workspace edits to LAN server
+  // Debounced push of local workspace edits to LAN server (E2EE before leaving browser)
   useEffect(() => {
     const canPush =
       (isLanClient && lanClientUnlocked && Boolean(lanToken)) ||
-      (!isLanClient && Boolean(lanStatus?.serverRunning) && Boolean(lanToken));
+      (!isLanClient &&
+        vaultMode === 'unlocked' &&
+        Boolean(lanStatus?.serverRunning) &&
+        Boolean(lanToken));
 
     if (!canPush || !lanToken) return;
     if (skipNextLanPushRef.current) {
@@ -1630,7 +1824,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
     const timer = window.setTimeout(async () => {
       try {
-        const res = await pushLanWorkspace(dbRef.current, lanToken);
+        const payload = await encryptWorkspaceForLan(dbRef.current);
+        const res = await pushLanWorkspace(payload, lanToken);
         lastLanVersionRef.current = Math.max(lastLanVersionRef.current, res.version);
         setLanLastSyncedAt(Date.now());
       } catch {
@@ -1639,55 +1834,85 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [db, isLanClient, lanClientUnlocked, lanStatus?.serverRunning, lanToken]);
+  }, [
+    db,
+    isLanClient,
+    lanClientUnlocked,
+    lanStatus?.serverRunning,
+    lanToken,
+    vaultMode,
+    encryptWorkspaceForLan,
+  ]);
 
-  const unlockLanClient = useCallback(async (password: string) => {
-    const res = await loginLan(password);
-    setLanToken(res.token);
-    if (res.workspace) {
-      skipNextLanPushRef.current = true;
-      setDb(res.workspace);
-    }
-    lastLanVersionRef.current = res.version || 1;
-    setLanClientUnlocked(true);
-    setLanLastSyncedAt(Date.now());
-    const status = await fetchLanMode(res.token).catch(() => null);
-    if (status) setLanStatus(status);
-  }, []);
+  const unlockLanClient = useCallback(
+    async (password: string) => {
+      const res = await loginLan(password);
+      lanE2eePassphraseRef.current = password;
+      lanE2eeKeyRef.current = null;
+      if (res.workspace) {
+        const decrypted = await decryptWorkspaceFromLan(res.workspace);
+        if (decrypted) {
+          skipNextLanPushRef.current = true;
+          setDb(decrypted);
+        }
+      }
+      setLanToken(res.token);
+      lastLanVersionRef.current = res.version || 1;
+      setLanClientUnlocked(true);
+      setLanLastSyncedAt(Date.now());
+      const status = await fetchLanMode(res.token).catch(() => null);
+      if (status) setLanStatus(status);
+    },
+    [decryptWorkspaceFromLan]
+  );
 
   const lockLanClient = useCallback(async () => {
     if (lanToken) {
       await logoutLan(lanToken);
     }
     setLanToken(null);
+    lanE2eePassphraseRef.current = null;
+    lanE2eeKeyRef.current = null;
     setLanClientUnlocked(false);
-    setDb({ notes: [], notebooks: [], tags: [], history: [], nextId: 1 });
+    setDb(createEmptyDatabaseState());
   }, [lanToken]);
 
-  const unlockHostLanControls = useCallback(async (password: string) => {
-    const res = await loginLan(password);
-    setLanToken(res.token);
-    lastLanVersionRef.current = res.version || 1;
-    const status = await fetchLanMode(res.token);
-    setLanStatus(status);
-    emitToast('Local network controls unlocked');
-  }, [emitToast]);
+  const unlockHostLanControls = useCallback(
+    async (password: string) => {
+      const res = await loginLan(password);
+      lanE2eePassphraseRef.current = password;
+      lanE2eeKeyRef.current = null;
+      setLanToken(res.token);
+      lastLanVersionRef.current = res.version || 1;
+      const status = await fetchLanMode(res.token);
+      setLanStatus(status);
+      emitToast('Local network controls unlocked');
+    },
+    [emitToast]
+  );
 
   const startHostLanServer = useCallback(
     async (password: string, port: number) => {
+      const effectivePassphrase = password.trim() || lanE2eePassphraseRef.current || '';
+      if (!effectivePassphrase && !getCapacitorLanPlugin()) {
+        throw new Error('LAN password is required for end-to-end encryption.');
+      }
+      lanE2eePassphraseRef.current = effectivePassphrase;
+      lanE2eeKeyRef.current = null;
+      const encryptedWorkspace = await encryptWorkspaceForLan(dbRef.current);
       const { status, token } = await startLanServer({
-        password,
+        password: effectivePassphrase,
         port,
-        workspace: dbRef.current,
+        workspace: encryptedWorkspace,
         token: lanToken,
       });
       if (token) setLanToken(token);
       setLanStatus(status);
       lastLanVersionRef.current = status.workspaceVersion || 1;
       setLanLastSyncedAt(Date.now());
-      emitToast(`Local network server started on port ${status.port}`);
+      emitToast(`HTTPS E2EE server started on port ${status.port}`);
     },
-    [lanToken, emitToast]
+    [lanToken, emitToast, encryptWorkspaceForLan]
   );
 
   const stopHostLanServer = useCallback(async () => {
@@ -1699,6 +1924,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     setLanStatus(status);
     if (!status.envLocked) {
       setLanToken(null);
+      lanE2eePassphraseRef.current = null;
+      lanE2eeKeyRef.current = null;
     }
     emitToast('Local network server stopped');
   }, [lanToken, emitToast]);
@@ -1710,11 +1937,16 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Unlock local network controls first');
       }
       await updateLanPassword(newPassword, tokenToUse);
+      lanE2eePassphraseRef.current = newPassword;
+      lanE2eeKeyRef.current = null;
+      const encryptedWorkspace = await encryptWorkspaceForLan(dbRef.current);
+      const pushRes = await pushLanWorkspace(encryptedWorkspace, tokenToUse);
+      lastLanVersionRef.current = Math.max(lastLanVersionRef.current, pushRes.version);
       const status = await fetchLanMode(tokenToUse);
       setLanStatus(status);
-      emitToast('Local network password updated & old devices disconnected');
+      emitToast('LAN password & E2EE key updated; old devices disconnected');
     },
-    [lanToken, emitToast]
+    [lanToken, emitToast, encryptWorkspaceForLan]
   );
 
   const revokeAllLanClients = useCallback(async () => {
@@ -1731,13 +1963,71 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const syncLanNow = useCallback(async () => {
     const tokenToUse = lanToken || (getCapacitorLanPlugin() ? 'native-host' : '');
     if (!tokenToUse) return;
-    const res = await pushLanWorkspace(dbRef.current, tokenToUse);
+    const encryptedWorkspace = await encryptWorkspaceForLan(dbRef.current);
+    const res = await pushLanWorkspace(encryptedWorkspace, tokenToUse);
     lastLanVersionRef.current = Math.max(lastLanVersionRef.current, res.version);
     setLanLastSyncedAt(Date.now());
     const status = await fetchLanMode(tokenToUse).catch(() => null);
     if (status) setLanStatus(status);
-    emitToast('Notes synced on local network');
-  }, [lanToken, emitToast]);
+    emitToast('Encrypted notes synced on local network');
+  }, [lanToken, emitToast, encryptWorkspaceForLan]);
+
+  const unlockVault = useCallback(
+    async (password: string) => {
+      const { state, key, saltBase64 } = await loadEncryptedVault(password);
+      const hydrated = hydrateDatabaseState(state);
+      vaultKeyRef.current = { key, saltBase64 };
+      nextIdRef.current = Math.max(1, hydrated.nextId);
+      setDb(hydrated);
+      setVaultEncrypted(true);
+      setVaultMode('unlocked');
+    },
+    []
+  );
+
+  const setupVaultEncryption = useCallback(
+    async (password: string) => {
+      const { key, saltBase64 } = await createEncryptedVault(dbRef.current, password);
+      vaultKeyRef.current = { key, saltBase64 };
+      setVaultEncrypted(true);
+      setVaultMode('unlocked');
+      emitToast('Local AES-256-GCM encryption enabled');
+    },
+    [emitToast]
+  );
+
+  const changeVaultPassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      if (vaultEncryptedRef.current) {
+        await loadEncryptedVault(currentPassword);
+      }
+      const { key, saltBase64 } = await createEncryptedVault(dbRef.current, newPassword);
+      vaultKeyRef.current = { key, saltBase64 };
+      setVaultEncrypted(true);
+      setVaultMode('unlocked');
+      emitToast(
+        vaultEncryptedRef.current
+          ? 'Master password updated'
+          : 'Local AES-256-GCM encryption enabled'
+      );
+    },
+    [emitToast]
+  );
+
+  const skipVaultSetup = useCallback(() => {
+    setPlainOptOut(true);
+    setVaultEncrypted(false);
+    setVaultMode('unlocked');
+  }, []);
+
+  const lockVaultNow = useCallback(() => {
+    if (!vaultEncryptedRef.current) return;
+    flushLocalPersistence();
+    vaultKeyRef.current = null;
+    setIsPrivateSafeUnlocked(false);
+    setDb(createEmptyDatabaseState());
+    setVaultMode('locked');
+  }, [flushLocalPersistence]);
 
   const value: NotesContextValue = {
     settings,
@@ -1830,6 +2120,14 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     changeHostLanPassword,
     revokeAllLanClients,
     syncLanNow,
+    vaultMode,
+    vaultEncrypted,
+    existingPlaintextCount: !vaultEncrypted ? db.notes.length : 0,
+    unlockVault,
+    setupVaultEncryption,
+    changeVaultPassword,
+    skipVaultSetup,
+    lockVaultNow,
   };
 
   return <NotesContext.Provider value={value}>{children}</NotesContext.Provider>;

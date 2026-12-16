@@ -1,4 +1,7 @@
+import { E2eeWorkspaceEnvelope } from './cryptoService';
 import { DatabaseState } from './notesRepository';
+
+export type SharedLanWorkspace = DatabaseState | E2eeWorkspaceEnvelope;
 
 export interface LanClientInfo {
   ip: string;
@@ -9,6 +12,9 @@ export interface LanClientInfo {
 export interface LanStatus {
   isLanClient: boolean;
   serverRunning: boolean;
+  httpsEnabled?: boolean;
+  certFingerprint?: string | null;
+  e2ee?: boolean;
   port: number;
   urls: string[];
   hasPassword: boolean;
@@ -106,9 +112,12 @@ export async function fetchLanMode(token?: string | null): Promise<LanStatus> {
 export async function loginLan(password: string): Promise<{
   token: string;
   role: 'HOST' | 'CLIENT';
-  workspace?: DatabaseState;
+  workspace?: SharedLanWorkspace;
   version: number;
   serverRunning?: boolean;
+  httpsEnabled?: boolean;
+  certFingerprint?: string | null;
+  e2ee?: boolean;
   port?: number;
   urls?: string[];
   activeClients?: number;
@@ -134,7 +143,7 @@ export async function logoutLan(token: string): Promise<void> {
 export async function startLanServer(opts: {
   password: string;
   port: number;
-  workspace: DatabaseState;
+  workspace: SharedLanWorkspace;
   token?: string | null;
 }): Promise<{ status: LanStatus; token: string | null }> {
   const cap = getCapacitorLanPlugin();
@@ -164,6 +173,9 @@ export async function startLanServer(opts: {
     ok: boolean;
     token: string | null;
     serverRunning: boolean;
+    httpsEnabled?: boolean;
+    certFingerprint?: string | null;
+    e2ee?: boolean;
     port: number;
     urls: string[];
     activeClients: number;
@@ -176,6 +188,9 @@ export async function startLanServer(opts: {
     status: {
       isLanClient: false,
       serverRunning: data.serverRunning,
+      httpsEnabled: data.httpsEnabled ?? true,
+      certFingerprint: data.certFingerprint ?? null,
+      e2ee: data.e2ee ?? false,
       port: data.port,
       urls: data.urls,
       hasPassword: true,
@@ -200,12 +215,17 @@ export async function stopLanServer(token: string): Promise<LanStatus> {
   const data = await parseJsonOrThrow<{
     ok: boolean;
     serverRunning: boolean;
+    httpsEnabled?: boolean;
+    certFingerprint?: string | null;
     urls: string[];
     activeClients: number;
   }>(res);
   return {
     isLanClient: false,
     serverRunning: data.serverRunning,
+    httpsEnabled: data.httpsEnabled ?? true,
+    certFingerprint: data.certFingerprint ?? null,
+    e2ee: false,
     port: 8765,
     urls: data.urls,
     hasPassword: false,
@@ -254,16 +274,16 @@ export async function revokeAllLanSessions(
 
 export async function pullLanWorkspace(
   token: string
-): Promise<{ workspace: DatabaseState; version: number }> {
+): Promise<{ workspace: SharedLanWorkspace; version: number }> {
   const res = await fetch('/api/lan/workspace', {
     headers: { Authorization: `Bearer ${token}` },
     cache: 'no-store',
   });
-  return parseJsonOrThrow<{ workspace: DatabaseState; version: number }>(res);
+  return parseJsonOrThrow<{ workspace: SharedLanWorkspace; version: number }>(res);
 }
 
 export async function pushLanWorkspace(
-  workspace: DatabaseState,
+  workspace: SharedLanWorkspace,
   token: string
 ): Promise<{ version: number }> {
   const cap = getCapacitorLanPlugin();
