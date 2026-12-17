@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { BarChart3, FileText, Folder, Pin, Shield, Tag, Type, X } from 'lucide-react';
 import { Note, Notebook } from '../types/models';
+import { getNoteWordAndCharCount } from '../utils/noteText';
 
 interface NoteStatisticsDialogProps {
   notes: Note[];
@@ -14,11 +15,17 @@ export function NoteStatisticsDialog({
   onDismiss,
 }: NoteStatisticsDialogProps) {
   const stats = useMemo(() => {
-    const totalWords = notes.reduce((acc, n) => {
-      if (!n.content.trim()) return acc;
-      return acc + n.content.trim().split(/\s+/).filter(Boolean).length;
-    }, 0);
-    const totalCharacters = notes.reduce((acc, n) => acc + n.content.length, 0);
+    const totals = notes.reduce(
+      (acc, n) => {
+        const counts = getNoteWordAndCharCount(n);
+        acc.words += counts.words;
+        acc.chars += counts.chars;
+        return acc;
+      },
+      { words: 0, chars: 0 }
+    );
+    const totalWords = totals.words;
+    const totalCharacters = totals.chars;
     const pinnedCount = notes.filter((n) => n.isPinned).length;
     const privateCount = notes.filter((n) => n.isPrivate).length;
 

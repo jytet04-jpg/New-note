@@ -100,12 +100,14 @@ public class LocalNetworkPlugin extends Plugin {
     private static class SessionInfo {
         final String ip;
         final String userAgent;
+        final String clientId;
         final long createdAt;
         final long expiresAt;
 
-        SessionInfo(String ip, String userAgent, long createdAt, long expiresAt) {
+        SessionInfo(String ip, String userAgent, String clientId, long createdAt, long expiresAt) {
             this.ip = ip;
             this.userAgent = userAgent;
+            this.clientId = clientId;
             this.createdAt = createdAt;
             this.expiresAt = expiresAt;
         }
@@ -228,11 +230,25 @@ public class LocalNetworkPlugin extends Plugin {
             call.reject("Missing workspaceJson");
             return;
         }
-        this.workspaceJson = json;
-        int v = this.workspaceVersion.incrementAndGet();
+        Integer expectedVersion = call.getInt("expectedVersion");
+        int nextVersion;
+        synchronized (stateLock) {
+            int currentVersion = this.workspaceVersion.get();
+            if (expectedVersion != null && expectedVersion.intValue() != currentVersion) {
+                JSObject conflictRet = new JSObject();
+                conflictRet.put("ok", false);
+                conflictRet.put("conflict", true);
+                conflictRet.put("version", currentVersion);
+                conflictRet.put("workspaceJson", this.workspaceJson);
+                call.resolve(conflictRet);
+                return;
+            }
+            this.workspaceJson = json;
+            nextVersion = this.workspaceVersion.incrementAndGet();
+        }
         JSObject ret = new JSObject();
         ret.put("ok", true);
-        ret.put("version", v);
+        ret.put("version", nextVersion);
         call.resolve(ret);
     }
 
@@ -549,6 +565,7 @@ public class LocalNetworkPlugin extends Plugin {
                 }
 
                 if (reqPath.equals("/api/lan/mode") && method.equals("GET")) {
+                    pruneExpiredSessions();
                     JSONObject obj = new JSONObject();
                     obj.put("isLanClient", true);
                     obj.put("serverRunning", true);
@@ -590,10 +607,26 @@ public class LocalNetworkPlugin extends Plugin {
                     }
 
                     rateLimits.remove(remoteIp);
-                    String token = createToken();
+                    pruneExpiredSessions();
+                    String clientId = jsonBody.optString("clientId", "").trim();
+                    if (clientId.length() > 64) clientId = clientId.substring(0, 64);
                     String ua = headers.getOrDefault("user-agent", "LAN Browser");
                     if (ua.length() > 120) ua = ua.substring(0, 120);
-                    sessions.put(token, new SessionInfo(remoteIp, ua, now, now + TOKEN_TTL_MS));
+
+                    Iterator<Map.Entry<String, SessionInfo>> sit = sessions.entrySet().iterator();
+                    while (sit.hasNext()) {
+                        SessionInfo existingInfo = sit.next().getValue();
+                        boolean sameClient = !clientId.isEmpty() && clientId.equals(existingInfo.clientId);
+                        boolean sameDeviceUa = clientId.isEmpty()
+                            && remoteIp.equals(existingInfo.ip)
+                            && ua.equals(existingInfo.userAgent);
+                        if (sameClient || sameDeviceUa) {
+                            sit.remove();
+                        }
+                    }
+
+                    String token = createToken();
+                    sessions.put(token, new SessionInfo(remoteIp, ua, clientId, now, now + TOKEN_TTL_MS));
 
                     JSONObject res = new JSONObject();
                     res.put("token", token);
@@ -644,8 +677,33 @@ public class LocalNetworkPlugin extends Plugin {
                             continue;
                         }
                         String updated = wsObj.toString();
-                        this.workspaceJson = updated;
-                        int nextV = this.workspaceVersion.incrementAndGet();
+                        int conflictVersion = -1;
+                        String conflictWsJson = null;
+                        int nextV = 0;
+                        synchronized (stateLock) {
+                            int currentVersion = this.workspaceVersion.get();
+                            if (reqObj.has("expectedVersion") && !reqObj.isNull("expectedVersion")) {
+                                int expectedVersion = reqObj.optInt("expectedVersion", currentVersion);
+                                if (expectedVersion != currentVersion) {
+                                    conflictVersion = currentVersion;
+                                    conflictWsJson = this.workspaceJson;
+                                }
+                            }
+                            if (conflictVersion < 0) {
+                                this.workspaceJson = updated;
+                                nextV = this.workspaceVersion.incrementAndGet();
+                            }
+                        }
+
+                        if (conflictVersion >= 0) {
+                            JSONObject conflictRes = new JSONObject();
+                            conflictRes.put("error", "Workspace version conflict");
+                            conflictRes.put("version", conflictVersion);
+                            conflictRes.put("workspace", new JSONObject(conflictWsJson));
+                            sendJson(out, 409, conflictRes.toString(), keepAlive);
+                            if (!keepAlive) break;
+                            continue;
+                        }
 
                         JSObject event = new JSObject();
                         event.put("workspaceJson", updated);
@@ -799,7 +857,10 @@ public class LocalNetworkPlugin extends Plugin {
 
     private void sendJson(OutputStream out, int code, String json, boolean keepAlive) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        String reason = code == 200 ? "OK" : (code == 401 ? "Unauthorized" : (code == 429 ? "Too Many Requests" : "Error"));
+        String reason = code == 200 ? "OK"
+            : (code == 401 ? "Unauthorized"
+            : (code == 409 ? "Conflict"
+            : (code == 429 ? "Too Many Requests" : "Error")));
         String conn = keepAlive ? "keep-alive\r\nKeep-Alive: timeout=5, max=100" : "close";
         String header =
             "HTTP/1.1 " + code + " " + reason + "\r\n"
@@ -1149,6 +1210,7 @@ public class LocalNetworkPlugin extends Plugin {
     }
 
     private JSObject buildStatusObject() {
+        pruneExpiredSessions();
         JSObject ret = new JSObject();
         ret.put("isLanClient", false);
         ret.put("serverRunning", running);

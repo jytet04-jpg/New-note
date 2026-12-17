@@ -1,6 +1,18 @@
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
-import { ChecklistItem, ExportFormat, Note, Notebook, Tag } from '../types/models';
+import {
+  ChecklistItem,
+  CodeBlock,
+  ExportFormat,
+  Note,
+  NoteAttachment,
+  NoteBlock,
+  Notebook,
+  SmartCardMeta,
+  TableData,
+  Tag,
+} from '../types/models';
+import { parseSketchList } from '../constants/theme';
 import {
   bytesToBase64,
   EncryptedExportEnvelope,
@@ -46,6 +58,40 @@ const EXT_MAP: Record<ExportFormat, string> = {
   ZIP: '.zip',
 };
 
+interface PdfFontBundle {
+  sansRegular: string;
+  sansBold: string;
+  monoRegular: string;
+}
+
+let cachedPdfFontsPromise: Promise<PdfFontBundle | null> | null = null;
+
+async function fetchFontBase64(url: string): Promise<string> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch font ${url}: ${res.status}`);
+  }
+  const buf = await res.arrayBuffer();
+  return bytesToBase64(new Uint8Array(buf));
+}
+
+function loadPdfFonts(): Promise<PdfFontBundle | null> {
+  if (!cachedPdfFontsPromise) {
+    cachedPdfFontsPromise = Promise.all([
+      fetchFontBase64('/fonts/LiberationSans-Regular.ttf'),
+      fetchFontBase64('/fonts/LiberationSans-Bold.ttf'),
+      fetchFontBase64('/fonts/LiberationMono-Regular.ttf'),
+    ])
+      .then(([sansRegular, sansBold, monoRegular]) => ({
+        sansRegular,
+        sansBold,
+        monoRegular,
+      }))
+      .catch(() => null);
+  }
+  return cachedPdfFontsPromise;
+}
+
 function formatDate(ts: number): string {
   return new Date(ts || Date.now()).toLocaleString();
 }
@@ -53,6 +99,13 @@ function formatDate(ts: number): string {
 function safeIndent(level: unknown): number {
   const n = typeof level === 'number' && Number.isFinite(level) ? Math.floor(level) : 0;
   return Math.max(0, Math.min(8, n));
+}
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function parseChecklist(json: string | undefined | null): ChecklistItem[] {
@@ -64,27 +117,237 @@ function parseChecklist(json: string | undefined | null): ChecklistItem[] {
   }
 }
 
-function toPdfSafeText(input: string): string {
-  // jsPDF's built-in Helvetica uses WinAnsi encoding; map unsupported Turkish/Unicode glyphs cleanly
-  return (input || '')
-    .replace(/ğ/g, 'g')
-    .replace(/Ğ/g, 'G')
-    .replace(/ş/g, 's')
-    .replace(/Ş/g, 'S')
-    .replace(/ı/g, 'i')
-    .replace(/İ/g, 'I')
-    .replace(/[“”]/g, '"')
-    .replace(/[‘’]/g, "'")
-    .replace(/[–—]/g, '-')
-    .replace(/…/g, '...')
-    .replace(/[^\x09\x0A\x0D\x20-\xFF]/g, '?');
+function parseLinkList(rawJson?: string | null): SmartCardMeta[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is Partial<SmartCardMeta> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          url: String(item.url || ''),
+          title: String(item.title || ''),
+          description: String(item.description || ''),
+          category: String(item.category || 'Bookmark'),
+          iconUrl: item.iconUrl ?? null,
+          coverImageUrl: item.coverImageUrl ?? null,
+        }));
+    }
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Partial<SmartCardMeta>;
+      if (obj.url || obj.title || obj.description) {
+        return [
+          {
+            url: String(obj.url || ''),
+            title: String(obj.title || ''),
+            description: String(obj.description || ''),
+            category: String(obj.category || 'Bookmark'),
+            iconUrl: obj.iconUrl ?? null,
+            coverImageUrl: obj.coverImageUrl ?? null,
+          },
+        ];
+      }
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
+function parseTableList(rawJson?: string | null): TableData[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (t): t is TableData =>
+          Boolean(t && typeof t === 'object' && Array.isArray((t as TableData).cells))
+      );
+    }
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as TableData).cells)) {
+      return [parsed as TableData];
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
+function parseCodeBlockList(rawJson?: string | null): CodeBlock[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is Partial<CodeBlock> => Boolean(item && typeof item === 'object'))
+        .map((item, idx) => ({
+          id: String(item.id || `code_${idx}`),
+          language: String(item.language || 'text'),
+          code: String(item.code || ''),
+        }));
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
+export function extractOrderedBlocks(note: Note): NoteBlock[] {
+  if (note.blocksJson && note.blocksJson.trim()) {
+    try {
+      const parsed = JSON.parse(note.blocksJson);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const valid = parsed.filter(
+          (item): item is NoteBlock =>
+            Boolean(item && typeof item === 'object' && typeof item.kind === 'string')
+        );
+        if (valid.length > 0) {
+          return valid;
+        }
+      }
+    } catch {
+      // Fallback to legacy fields
+    }
+  }
+
+  const blocks: NoteBlock[] = [];
+  if (note.content && note.content.trim().length > 0) {
+    blocks.push({ id: 'legacy_text', kind: 'TEXT', text: note.content });
+  }
+
+  const checklist = parseChecklist(note.checklistJson);
+  if (checklist.length > 0) {
+    blocks.push({ id: 'legacy_checklist', kind: 'CHECKLIST', items: checklist });
+  }
+
+  parseSketchList(note.sketchPath).forEach((dataUrl, idx) => {
+    blocks.push({ id: `legacy_sketch_${idx}`, kind: 'SKETCH', dataUrl });
+  });
+
+  try {
+    const attachments = JSON.parse(note.attachmentsJson || '[]');
+    if (Array.isArray(attachments)) {
+      attachments.forEach((att, idx) => {
+        if (att && typeof att === 'object') {
+          blocks.push({
+            id: `legacy_att_${idx}`,
+            kind: 'ATTACHMENT',
+            attachment: att as NoteAttachment,
+          });
+        }
+      });
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+
+  parseTableList(note.tableDataJson).forEach((table, idx) => {
+    blocks.push({ id: `legacy_table_${idx}`, kind: 'TABLE', table });
+  });
+
+  parseCodeBlockList(note.codeBlocksJson).forEach((cb, idx) => {
+    blocks.push({
+      id: cb.id || `legacy_code_${idx}`,
+      kind: 'CODE',
+      language: cb.language,
+      code: cb.code,
+    });
+  });
+
+  parseLinkList(note.smartCardMetaJson).forEach((link, idx) => {
+    blocks.push({ id: `legacy_link_${idx}`, kind: 'LINK', link });
+  });
+
+  return blocks;
+}
+
+function sanitizeSafeExternalUrl(rawUrl: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  if (/^(https?:|mailto:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}(\/.*)?$/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return null;
+}
+
+function isSafeDataMediaUrl(uri: string, allowedPrefix: 'image/' | 'audio/' | 'application/pdf'): boolean {
+  return typeof uri === 'string' && uri.startsWith(`data:${allowedPrefix}`);
+}
+
+function sanitizeFilenameSegment(raw: string, fallback: string): string {
+  const cleaned = (raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || fallback;
+}
+
+function parseDataUrlBytes(dataUrl: string): { mime: string; bytes: Uint8Array } | null {
+  if (!dataUrl || !dataUrl.startsWith('data:')) return null;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  const header = dataUrl.slice(5, commaIdx);
+  const body = dataUrl.slice(commaIdx + 1);
+  const isBase64 = header.toLowerCase().includes(';base64');
+  const mime = header.split(';')[0] || 'application/octet-stream';
+  try {
+    if (isBase64) {
+      const binary = atob(body);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return { mime, bytes };
+    }
+    const decoded = decodeURIComponent(body);
+    return { mime, bytes: new TextEncoder().encode(decoded) };
+  } catch {
+    return null;
+  }
+}
+
+function mimeToExtension(mime: string, fallbackName = ''): string {
+  const lowerName = fallbackName.toLowerCase();
+  const dotIdx = lowerName.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < lowerName.length - 1) {
+    return lowerName.slice(dotIdx);
+  }
+  const m = mime.toLowerCase();
+  if (m.includes('png')) return '.png';
+  if (m.includes('jpeg') || m.includes('jpg')) return '.jpg';
+  if (m.includes('webp')) return '.webp';
+  if (m.includes('gif')) return '.gif';
+  if (m.includes('pdf')) return '.pdf';
+  if (m.includes('mpeg') || m.includes('mp3')) return '.mp3';
+  if (m.includes('wav')) return '.wav';
+  if (m.includes('ogg')) return '.ogg';
+  if (m.includes('mp4')) return '.mp4';
+  return '.bin';
+}
+
+function formatTableAsText(table: TableData): string {
+  const rows = Array.isArray(table.cells) ? table.cells : [];
+  if (rows.length === 0) return '';
+  return rows
+    .map((row, idx) => {
+      const line = `| ${row.map((cell) => (cell || '').replace(/\r?\n/g, ' ')).join(' | ')} |`;
+      if (idx === 0) {
+        const sep = `| ${row.map(() => '---').join(' | ')} |`;
+        return `${line}\n${sep}`;
+      }
+      return line;
+    })
+    .join('\n');
 }
 
 function buildPlainText(notes: Note[], includeHeader: boolean, includeMetadata: boolean): string {
   const lines: string[] = [];
   if (includeHeader) {
     lines.push('=========================================');
-    lines.push('         LS NOTES EXPORT COLLECTION      ');
+    lines.push('          INKPAD EXPORT COLLECTION       ');
     lines.push(` Export Date: ${new Date().toLocaleString()}`);
     lines.push(` Total Notes: ${notes.length}`);
     lines.push('=========================================');
@@ -101,23 +364,75 @@ function buildPlainText(notes: Note[], includeHeader: boolean, includeMetadata: 
       if (note.tagsCsv) lines.push(`Tags: ${note.tagsCsv}`);
     }
     lines.push('-----------------------------------------');
-    const checklist = parseChecklist(note.checklistJson);
-    if (checklist.length > 0) {
-      checklist.forEach((item) => {
-        lines.push(
-          `${'  '.repeat(safeIndent(item.indentLevel))}[${item.isChecked ? 'x' : ' '}] ${item.text || ''}`
-        );
+
+    const blocks = extractOrderedBlocks(note);
+    if (blocks.length === 0 && note.content) {
+      lines.push(note.content);
+    } else {
+      blocks.forEach((block) => {
+        switch (block.kind) {
+          case 'TEXT':
+            if (block.text.trim()) {
+              lines.push(block.text);
+              lines.push('');
+            }
+            break;
+          case 'CHECKLIST':
+            block.items.forEach((item) => {
+              lines.push(
+                `${'  '.repeat(safeIndent(item.indentLevel))}[${item.isChecked ? 'x' : ' '}] ${item.text || ''}`
+              );
+            });
+            lines.push('');
+            break;
+          case 'CODE':
+            lines.push(`\`\`\`${block.language || 'text'}`);
+            lines.push(block.code || '');
+            lines.push('```');
+            lines.push('');
+            break;
+          case 'TABLE': {
+            const tbl = formatTableAsText(block.table);
+            if (tbl) {
+              lines.push(tbl);
+              lines.push('');
+            }
+            break;
+          }
+          case 'LINK': {
+            const { title, url, category, description } = block.link;
+            lines.push(`[Link${category ? ` - ${category}` : ''}] ${title || url || 'Untitled Link'}`);
+            if (url) lines.push(`URL: ${url}`);
+            if (description) lines.push(description);
+            lines.push('');
+            break;
+          }
+          case 'SKETCH':
+            lines.push('[Sketch drawing attached]');
+            lines.push('');
+            break;
+          case 'ATTACHMENT': {
+            const att = block.attachment;
+            lines.push(
+              `[Attachment: ${att.name || 'file'} (${att.mimeType || 'file'}, ${formatFileSize(att.sizeBytes)})]`
+            );
+            lines.push('');
+            break;
+          }
+        }
       });
-      lines.push('');
     }
-    lines.push(note.content || '');
     lines.push('');
   });
 
   return lines.join('\n');
 }
 
-function buildMarkdownNote(note: Note, includeMetadata: boolean): string {
+function buildMarkdownNote(
+  note: Note,
+  includeMetadata: boolean,
+  assetResolver?: (filenameHint: string, dataUrl: string) => string | null
+): string {
   const lines: string[] = [];
   if (includeMetadata) {
     lines.push('---');
@@ -131,19 +446,102 @@ function buildMarkdownNote(note: Note, includeMetadata: boolean): string {
   }
   lines.push(`# ${note.title || 'Untitled Note'}`);
   lines.push('');
-  const checklist = parseChecklist(note.checklistJson);
-  if (checklist.length > 0) {
-    checklist.forEach((item) => {
-      lines.push(
-        `${'  '.repeat(safeIndent(item.indentLevel))}- [${item.isChecked ? 'x' : ' '}] ${item.text || ''}`
-      );
-    });
-    lines.push('');
-  }
-  if (note.content) {
-    lines.push(note.content);
-  }
-  return lines.join('\n');
+
+  const blocks = extractOrderedBlocks(note);
+  let sketchIdx = 1;
+  blocks.forEach((block) => {
+    switch (block.kind) {
+      case 'TEXT':
+        if (block.text.trim()) {
+          lines.push(block.text);
+          lines.push('');
+        }
+        break;
+      case 'CHECKLIST':
+        block.items.forEach((item) => {
+          lines.push(
+            `${'  '.repeat(safeIndent(item.indentLevel))}- [${item.isChecked ? 'x' : ' '}] ${item.text || ''}`
+          );
+        });
+        lines.push('');
+        break;
+      case 'CODE':
+        lines.push(`\`\`\`${(block.language || '').trim()}`);
+        lines.push(block.code || '');
+        lines.push('```');
+        lines.push('');
+        break;
+      case 'TABLE': {
+        const rows = Array.isArray(block.table.cells) ? block.table.cells : [];
+        if (rows.length > 0) {
+          rows.forEach((row, idx) => {
+            lines.push(
+              `| ${row.map((c) => (c || '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')).join(' | ')} |`
+            );
+            if (idx === 0) {
+              lines.push(`| ${row.map(() => '---').join(' | ')} |`);
+            }
+          });
+          lines.push('');
+        }
+        break;
+      }
+      case 'LINK': {
+        const { title, url, category, description } = block.link;
+        const safeUrl = sanitizeSafeExternalUrl(url);
+        const label = title || url || 'Bookmark';
+        const linkPart = safeUrl ? `[${label}](${safeUrl})` : label;
+        lines.push(`> **${linkPart}**${category ? ` _(${category})_` : ''}`);
+        if (description) {
+          lines.push(`> ${description}`);
+        }
+        lines.push('');
+        break;
+      }
+      case 'SKETCH': {
+        const resolved = assetResolver
+          ? assetResolver(`sketch_${sketchIdx++}.png`, block.dataUrl)
+          : isSafeDataMediaUrl(block.dataUrl, 'image/')
+          ? block.dataUrl
+          : null;
+        if (resolved) {
+          lines.push(`![Sketch](${resolved})`);
+        } else {
+          lines.push('_Sketch drawing_');
+        }
+        lines.push('');
+        break;
+      }
+      case 'ATTACHMENT': {
+        const att = block.attachment;
+        const resolved = assetResolver
+          ? assetResolver(att.name || 'attachment', att.uriOrPath)
+          : null;
+        if (att.mimeType.startsWith('image/')) {
+          const src =
+            resolved ||
+            (isSafeDataMediaUrl(att.uriOrPath, 'image/') ? att.uriOrPath : null);
+          if (src) {
+            lines.push(`![${att.name || 'Image'}](${src})`);
+          } else {
+            lines.push(`- Image attachment: **${att.name}** (${formatFileSize(att.sizeBytes)})`);
+          }
+        } else if (resolved) {
+          lines.push(
+            `- [${att.name || 'Attachment'}](${resolved}) (${att.mimeType || 'file'}, ${formatFileSize(att.sizeBytes)})`
+          );
+        } else {
+          lines.push(
+            `- Attachment: **${att.name || 'file'}** (${att.mimeType || 'file'}, ${formatFileSize(att.sizeBytes)})`
+          );
+        }
+        lines.push('');
+        break;
+      }
+    }
+  });
+
+  return lines.join('\n').trimEnd() + '\n';
 }
 
 function buildHtmlDocument(notes: Note[], includeHeader: boolean, includeMetadata: boolean): string {
@@ -156,16 +554,130 @@ function buildHtmlDocument(notes: Note[], includeHeader: boolean, includeMetadat
 
   const cards = notes
     .map((note) => {
-      const checklist = parseChecklist(note.checklistJson);
-      const checklistHtml =
-        checklist.length > 0
-          ? `<ul>${checklist
-              .map(
-                (item) =>
-                  `<li style="list-style:none;">${item.isChecked ? '☑' : '☐'} ${escapeHtml(item.text || '')}</li>`
-              )
-              .join('')}</ul>`
-          : '';
+      const blocks = extractOrderedBlocks(note);
+      const blocksHtml = blocks
+        .map((block) => {
+          switch (block.kind) {
+            case 'TEXT':
+              return block.text.trim()
+                ? `<pre style="white-space:pre-wrap;font-family:inherit;line-height:1.6;color:#2c2542;margin:10px 0;">${escapeHtml(
+                    block.text
+                  )}</pre>`
+                : '';
+            case 'CHECKLIST':
+              return `<ul style="padding-left:0;margin:10px 0;">${block.items
+                .map(
+                  (item) =>
+                    `<li style="list-style:none;margin:4px 0;padding-left:${
+                      safeIndent(item.indentLevel) * 20
+                    }px;${item.isChecked ? 'text-decoration:line-through;opacity:0.6;' : ''}">${
+                      item.isChecked ? '☑' : '☐'
+                    } ${escapeHtml(item.text || '')}</li>`
+                )
+                .join('')}</ul>`;
+            case 'CODE':
+              return `<div style="margin:12px 0;border:1px solid #d9d1ec;border-radius:10px;background:#18132b;color:#f0ebf9;overflow:hidden;">
+                <div style="padding:6px 12px;font-size:11px;font-family:ui-monospace,monospace;background:#261f42;color:#d1c4e9;">${escapeHtml(
+                  block.language || 'code'
+                )}</div>
+                <pre style="margin:0;padding:12px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,monospace;font-size:13px;line-height:1.5;"><code>${escapeHtml(
+                  block.code || ''
+                )}</code></pre>
+              </div>`;
+            case 'TABLE': {
+              const rows = Array.isArray(block.table.cells) ? block.table.cells : [];
+              if (rows.length === 0) return '';
+              return `<div style="overflow-x:auto;margin:12px 0;">
+                <table style="border-collapse:collapse;width:100%;font-size:13px;">
+                  <tbody>
+                    ${rows
+                      .map(
+                        (row, ri) =>
+                          `<tr>${row
+                            .map((cell) => {
+                              const tag = ri === 0 ? 'th' : 'td';
+                              return `<${tag} style="border:1px solid #d9d1ec;padding:7px 10px;text-align:left;${
+                                ri === 0 ? 'background:#f3eef9;font-weight:600;' : ''
+                              }">${escapeHtml(cell || '')}</${tag}>`;
+                            })
+                            .join('')}</tr>`
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`;
+            }
+            case 'LINK': {
+              const safeUrl = sanitizeSafeExternalUrl(block.link.url);
+              const displayTitle = escapeHtml(
+                block.link.title || block.link.url || 'Bookmark'
+              );
+              return `<div style="margin:12px 0;padding:12px 14px;border:1px solid #e0d7f4;border-radius:10px;background:#f8f6fc;">
+                <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#673ab7;margin-bottom:4px;">${escapeHtml(
+                  block.link.category || 'Bookmark'
+                )}</div>
+                <div style="font-weight:600;font-size:14px;">${
+                  safeUrl
+                    ? `<a href="${escapeHtml(
+                        safeUrl
+                      )}" target="_blank" rel="noopener noreferrer" style="color:#4527a0;text-decoration:underline;">${displayTitle}</a>`
+                    : displayTitle
+                }</div>
+                ${
+                  block.link.description
+                    ? `<div style="font-size:12px;color:#4a4458;margin-top:4px;">${escapeHtml(
+                        block.link.description
+                      )}</div>`
+                    : ''
+                }
+              </div>`;
+            }
+            case 'SKETCH':
+              return isSafeDataMediaUrl(block.dataUrl, 'image/')
+                ? `<figure style="margin:12px 0;padding:10px;border:1px solid #e0d7f4;border-radius:10px;background:#ffffff;text-align:center;">
+                    <img src="${block.dataUrl}" alt="Sketch" style="max-width:100%;max-height:420px;border-radius:8px;" />
+                  </figure>`
+                : '';
+            case 'ATTACHMENT': {
+              const att = block.attachment;
+              if (att.mimeType.startsWith('image/') && isSafeDataMediaUrl(att.uriOrPath, 'image/')) {
+                return `<figure style="margin:12px 0;padding:10px;border:1px solid #e0d7f4;border-radius:10px;background:#faf8fe;">
+                  <figcaption style="font-size:12px;font-weight:600;margin-bottom:6px;color:#4a4458;">${escapeHtml(
+                    att.name
+                  )}</figcaption>
+                  <img src="${att.uriOrPath}" alt="${escapeHtml(
+                    att.name
+                  )}" style="max-width:100%;max-height:420px;border-radius:8px;" />
+                </figure>`;
+              }
+              if (att.mimeType.startsWith('audio/') && isSafeDataMediaUrl(att.uriOrPath, 'audio/')) {
+                return `<div style="margin:12px 0;padding:10px 12px;border:1px solid #e0d7f4;border-radius:10px;background:#faf8fe;">
+                  <div style="font-size:12px;font-weight:600;margin-bottom:6px;">${escapeHtml(
+                    att.name
+                  )} (${escapeHtml(formatFileSize(att.sizeBytes))})</div>
+                  <audio controls src="${att.uriOrPath}" style="width:100%;"></audio>
+                </div>`;
+              }
+              const safeDownloadHref = isSafeDataMediaUrl(att.uriOrPath, 'application/pdf')
+                ? att.uriOrPath
+                : null;
+              return `<div style="margin:10px 0;padding:10px 12px;border:1px solid #e0d7f4;border-radius:10px;background:#faf8fe;font-size:13px;">
+                ${
+                  safeDownloadHref
+                    ? `<a href="${safeDownloadHref}" download="${escapeHtml(
+                        att.name
+                      )}" style="color:#4527a0;font-weight:600;">${escapeHtml(att.name)}</a>`
+                    : `<strong>${escapeHtml(att.name)}</strong>`
+                }
+                <span style="color:#6b6280;font-size:12px;"> (${escapeHtml(
+                  att.mimeType || 'file'
+                )} · ${escapeHtml(formatFileSize(att.sizeBytes))})</span>
+              </div>`;
+            }
+          }
+        })
+        .join('\n');
+
       const metaHtml = includeMetadata
         ? `<p style="color:#6b6280;font-size:12px;">Notebook: ${escapeHtml(
             note.notebookName || 'Uncategorized'
@@ -176,10 +688,7 @@ function buildHtmlDocument(notes: Note[], includeHeader: boolean, includeMetadat
       return `<article style="background:#ffffff;border:1px solid #e0d7f4;border-radius:12px;padding:20px;margin-bottom:16px;">
         <h2 style="margin:0 0 8px 0;color:#1c1833;">${escapeHtml(note.title || 'Untitled Note')}</h2>
         ${metaHtml}
-        ${checklistHtml}
-        <pre style="white-space:pre-wrap;font-family:inherit;line-height:1.6;color:#2c2542;">${escapeHtml(
-          note.content || ''
-        )}</pre>
+        ${blocksHtml}
       </article>`;
     })
     .join('\n');
@@ -255,8 +764,76 @@ function buildJsonPayload(
   };
 }
 
-function buildPdfBlob(notes: Note[], includeHeader: boolean, includeMetadata: boolean): Blob {
+function toPdfAsciiFallback(input: string): string {
+  return (input || '')
+    .replace(/ğ/g, 'g')
+    .replace(/Ğ/g, 'G')
+    .replace(/ş/g, 's')
+    .replace(/Ş/g, 'S')
+    .replace(/ı/g, 'i')
+    .replace(/İ/g, 'I')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[–—]/g, '-')
+    .replace(/…/g, '...')
+    .replace(/[^\x09\x0A\x0D\x20-\xFF]/g, '?');
+}
+
+function loadImageDimensions(
+  dataUrl: string
+): Promise<{ width: number; height: number; format: 'PNG' | 'JPEG' | 'WEBP' } | null> {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return Promise.resolve(null);
+  const lowerHeader = dataUrl.slice(0, 40).toLowerCase();
+  const format: 'PNG' | 'JPEG' | 'WEBP' = lowerHeader.includes('image/jpeg') || lowerHeader.includes('image/jpg')
+    ? 'JPEG'
+    : lowerHeader.includes('image/webp')
+    ? 'WEBP'
+    : 'PNG';
+
+  if (typeof Image === 'undefined') return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    const timer = window.setTimeout(() => resolve(null), 4000);
+    img.onload = () => {
+      window.clearTimeout(timer);
+      resolve({
+        width: img.naturalWidth || 600,
+        height: img.naturalHeight || 400,
+        format,
+      });
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      resolve(null);
+    };
+    img.src = dataUrl;
+  });
+}
+
+async function buildPdfBlob(
+  notes: Note[],
+  includeHeader: boolean,
+  includeMetadata: boolean
+): Promise<Blob> {
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+  const fontBundle = await loadPdfFonts();
+  const hasUnicodeFonts = Boolean(fontBundle);
+
+  if (fontBundle) {
+    doc.addFileToVFS('LiberationSans-Regular.ttf', fontBundle.sansRegular);
+    doc.addFont('LiberationSans-Regular.ttf', 'LiberationSans', 'normal');
+    doc.addFileToVFS('LiberationSans-Bold.ttf', fontBundle.sansBold);
+    doc.addFont('LiberationSans-Bold.ttf', 'LiberationSans', 'bold');
+    doc.addFileToVFS('LiberationMono-Regular.ttf', fontBundle.monoRegular);
+    doc.addFont('LiberationMono-Regular.ttf', 'LiberationMono', 'normal');
+  }
+
+  const sansFamily = hasUnicodeFonts ? 'LiberationSans' : 'helvetica';
+  const monoFamily = hasUnicodeFonts ? 'LiberationMono' : 'courier';
+  const pdfText = (text: string) =>
+    hasUnicodeFonts ? text || '' : toPdfAsciiFallback(text || '');
+
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
   const margin = 40;
@@ -271,15 +848,16 @@ function buildPdfBlob(notes: Note[], includeHeader: boolean, includeMetadata: bo
   };
 
   if (includeHeader) {
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(sansFamily, 'bold');
     doc.setFontSize(18);
-    doc.text('InkPad Collection', margin, y);
+    doc.setTextColor(28, 24, 51);
+    doc.text(pdfText('InkPad Collection'), margin, y);
     y += 22;
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(sansFamily, 'normal');
     doc.setFontSize(10);
     doc.setTextColor(100);
     doc.text(
-      toPdfSafeText(`Exported on ${new Date().toLocaleString()} | Total notes: ${notes.length}`),
+      pdfText(`Exported on ${new Date().toLocaleString()} · Total notes: ${notes.length}`),
       margin,
       y
     );
@@ -290,22 +868,24 @@ function buildPdfBlob(notes: Note[], includeHeader: boolean, includeMetadata: bo
     doc.setTextColor(20);
   }
 
-  notes.forEach((note, idx) => {
+  for (let idx = 0; idx < notes.length; idx++) {
+    const note = notes[idx];
     ensureSpace(50);
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(sansFamily, 'bold');
     doc.setFontSize(14);
+    doc.setTextColor(28, 24, 51);
     const titleLines = doc.splitTextToSize(
-      toPdfSafeText(`${idx + 1}. ${note.title || 'Untitled Note'}`),
+      pdfText(`${idx + 1}. ${note.title || 'Untitled Note'}`),
       maxWidth
-    );
-    titleLines.forEach((line: string) => {
+    ) as string[];
+    titleLines.forEach((line) => {
       ensureSpace(18);
       doc.text(line, margin, y);
       y += 16;
     });
 
     if (includeMetadata) {
-      doc.setFont('helvetica', 'italic');
+      doc.setFont(sansFamily, 'normal');
       doc.setFontSize(9);
       doc.setTextColor(110);
       const meta = [
@@ -314,9 +894,9 @@ function buildPdfBlob(notes: Note[], includeHeader: boolean, includeMetadata: bo
         note.tagsCsv ? `Tags: ${note.tagsCsv}` : '',
       ]
         .filter(Boolean)
-        .join(' | ');
-      const metaLines = doc.splitTextToSize(toPdfSafeText(meta), maxWidth);
-      metaLines.forEach((line: string) => {
+        .join(' · ');
+      const metaLines = doc.splitTextToSize(pdfText(meta), maxWidth) as string[];
+      metaLines.forEach((line) => {
         ensureSpace(14);
         doc.text(line, margin, y);
         y += 13;
@@ -325,32 +905,262 @@ function buildPdfBlob(notes: Note[], includeHeader: boolean, includeMetadata: bo
       y += 4;
     }
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(11);
-    const checklist = parseChecklist(note.checklistJson);
-    const bodyText = [
-      ...checklist.map(
-        (c) =>
-          `${'  '.repeat(safeIndent(c.indentLevel))}[${c.isChecked ? 'x' : ' '}] ${c.text || ''}`
-      ),
-      note.content || '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    const wrapped = doc.splitTextToSize(toPdfSafeText(bodyText || '(No content)'), maxWidth);
-    wrapped.forEach((line: string) => {
-      ensureSpace(15);
-      doc.text(line, margin, y);
+    const blocks = extractOrderedBlocks(note);
+    if (blocks.length === 0) {
+      doc.setFont(sansFamily, 'normal');
+      doc.setFontSize(11);
+      ensureSpace(16);
+      doc.setTextColor(120);
+      doc.text(pdfText('(No content)'), margin, y);
+      doc.setTextColor(20);
       y += 15;
-    });
+    }
 
-    y += 14;
+    for (const block of blocks) {
+      switch (block.kind) {
+        case 'TEXT': {
+          if (!block.text.trim()) break;
+          doc.setFont(sansFamily, 'normal');
+          doc.setFontSize(11);
+          doc.setTextColor(25);
+          const wrapped = doc.splitTextToSize(pdfText(block.text), maxWidth) as string[];
+          wrapped.forEach((line) => {
+            ensureSpace(15);
+            doc.text(line, margin, y);
+            y += 15;
+          });
+          y += 6;
+          break;
+        }
+        case 'CHECKLIST': {
+          doc.setFont(sansFamily, 'normal');
+          doc.setFontSize(10.5);
+          doc.setTextColor(25);
+          block.items.forEach((item) => {
+            const prefix = `${'  '.repeat(safeIndent(item.indentLevel))}[${
+              item.isChecked ? 'x' : ' '
+            }] `;
+            const lines = doc.splitTextToSize(
+              pdfText(`${prefix}${item.text || ''}`),
+              maxWidth
+            ) as string[];
+            lines.forEach((line) => {
+              ensureSpace(14);
+              doc.text(line, margin, y);
+              y += 14;
+            });
+          });
+          y += 6;
+          break;
+        }
+        case 'CODE': {
+          const pad = 8;
+          doc.setFont(sansFamily, 'bold');
+          doc.setFontSize(8.5);
+          ensureSpace(32);
+          doc.setTextColor(103, 58, 183);
+          doc.text(pdfText(`Code (${block.language || 'text'})`), margin, y);
+          y += 11;
+
+          doc.setFont(monoFamily, 'normal');
+          doc.setFontSize(9.5);
+          const codeLines = doc.splitTextToSize(
+            pdfText(block.code || ''),
+            maxWidth - pad * 2
+          ) as string[];
+          const lineHeight = 12.5;
+          let lineIdx = 0;
+          while (lineIdx < codeLines.length) {
+            const availableHeight = pageHeight - margin - y - pad * 2;
+            const fitCount = Math.max(1, Math.floor(availableHeight / lineHeight));
+            if (availableHeight < lineHeight * 2 && y > margin + 20) {
+              doc.addPage();
+              y = margin + 10;
+              continue;
+            }
+            const chunk = codeLines.slice(lineIdx, lineIdx + fitCount);
+            const boxHeight = chunk.length * lineHeight + pad * 2;
+            doc.setFillColor(244, 241, 252);
+            doc.setDrawColor(216, 206, 240);
+            doc.roundedRect(margin, y, maxWidth, boxHeight, 4, 4, 'FD');
+            doc.setTextColor(35, 29, 58);
+            let innerY = y + pad + 9;
+            chunk.forEach((cl) => {
+              doc.text(cl, margin + pad, innerY);
+              innerY += lineHeight;
+            });
+            y += boxHeight + 6;
+            lineIdx += chunk.length;
+          }
+          doc.setTextColor(20);
+          y += 4;
+          break;
+        }
+        case 'TABLE': {
+          const rows = Array.isArray(block.table.cells) ? block.table.cells : [];
+          const colCount = rows[0]?.length || block.table.cols || 0;
+          if (rows.length === 0 || colCount === 0) break;
+          const colWidth = maxWidth / colCount;
+          const cellPad = 5;
+          doc.setFontSize(9.5);
+          rows.forEach((row, rIdx) => {
+            doc.setFont(sansFamily, rIdx === 0 ? 'bold' : 'normal');
+            const wrappedCols = row.map((cell) =>
+              doc.splitTextToSize(pdfText(cell || ''), Math.max(20, colWidth - cellPad * 2)) as string[]
+            );
+            const maxLines = Math.max(1, ...wrappedCols.map((wc) => wc.length));
+            const rowHeight = maxLines * 12 + cellPad * 2;
+            ensureSpace(rowHeight + 4);
+            wrappedCols.forEach((linesInCell, cIdx) => {
+              const x = margin + cIdx * colWidth;
+              if (rIdx === 0) {
+                doc.setFillColor(237, 231, 246);
+                doc.setDrawColor(200, 190, 224);
+                doc.rect(x, y, colWidth, rowHeight, 'FD');
+              } else {
+                doc.setDrawColor(215, 208, 232);
+                doc.rect(x, y, colWidth, rowHeight, 'S');
+              }
+              doc.setTextColor(28, 24, 51);
+              linesInCell.forEach((ln, li) => {
+                doc.text(ln, x + cellPad, y + cellPad + 9 + li * 12);
+              });
+            });
+            y += rowHeight;
+          });
+          y += 10;
+          doc.setTextColor(20);
+          break;
+        }
+        case 'LINK': {
+          doc.setFont(sansFamily, 'bold');
+          doc.setFontSize(10);
+          const heading = `${block.link.category ? `[${block.link.category}] ` : ''}${
+            block.link.title || block.link.url || 'Bookmark'
+          }`;
+          const headLines = doc.splitTextToSize(pdfText(heading), maxWidth - 16) as string[];
+          doc.setFont(sansFamily, 'normal');
+          doc.setFontSize(9);
+          const urlLines = block.link.url
+            ? (doc.splitTextToSize(pdfText(block.link.url), maxWidth - 16) as string[])
+            : [];
+          const descLines = block.link.description
+            ? (doc.splitTextToSize(pdfText(block.link.description), maxWidth - 16) as string[])
+            : [];
+          const cardHeight =
+            14 +
+            headLines.length * 13 +
+            urlLines.length * 12 +
+            descLines.length * 12;
+          ensureSpace(cardHeight + 6);
+          doc.setFillColor(248, 246, 252);
+          doc.setDrawColor(224, 215, 244);
+          doc.roundedRect(margin, y, maxWidth, cardHeight, 5, 5, 'FD');
+          let ly = y + 14;
+          doc.setFont(sansFamily, 'bold');
+          doc.setFontSize(10);
+          doc.setTextColor(69, 39, 160);
+          headLines.forEach((l) => {
+            doc.text(l, margin + 8, ly);
+            ly += 13;
+          });
+          doc.setFont(sansFamily, 'normal');
+          doc.setFontSize(9);
+          doc.setTextColor(95, 85, 120);
+          urlLines.forEach((l) => {
+            doc.text(l, margin + 8, ly);
+            ly += 12;
+          });
+          doc.setTextColor(40);
+          descLines.forEach((l) => {
+            doc.text(l, margin + 8, ly);
+            ly += 12;
+          });
+          y += cardHeight + 8;
+          doc.setTextColor(20);
+          break;
+        }
+        case 'SKETCH': {
+          const info = await loadImageDimensions(block.dataUrl);
+          if (info) {
+            const maxImgW = maxWidth;
+            const maxImgH = pageHeight * 0.42;
+            const scale = Math.min(maxImgW / info.width, maxImgH / info.height, 1);
+            const drawW = Math.max(40, info.width * scale);
+            const drawH = Math.max(30, info.height * scale);
+            ensureSpace(drawH + 22);
+            doc.setFont(sansFamily, 'bold');
+            doc.setFontSize(9);
+            doc.setTextColor(100);
+            doc.text(pdfText('Sketch:'), margin, y);
+            y += 6;
+            try {
+              doc.addImage(block.dataUrl, info.format, margin, y, drawW, drawH);
+              y += drawH + 10;
+              break;
+            } catch {
+              // Fallback text below
+            }
+          }
+          ensureSpace(16);
+          doc.setFont(sansFamily, 'normal');
+          doc.setFontSize(10);
+          doc.text(pdfText('[Sketch drawing]'), margin, y);
+          y += 14;
+          break;
+        }
+        case 'ATTACHMENT': {
+          const att = block.attachment;
+          if (
+            att.mimeType.startsWith('image/') &&
+            isSafeDataMediaUrl(att.uriOrPath, 'image/')
+          ) {
+            const info = await loadImageDimensions(att.uriOrPath);
+            if (info) {
+              const maxImgW = maxWidth;
+              const maxImgH = pageHeight * 0.42;
+              const scale = Math.min(maxImgW / info.width, maxImgH / info.height, 1);
+              const drawW = Math.max(40, info.width * scale);
+              const drawH = Math.max(30, info.height * scale);
+              ensureSpace(drawH + 24);
+              doc.setFont(sansFamily, 'bold');
+              doc.setFontSize(9);
+              doc.setTextColor(90);
+              doc.text(pdfText(att.name || 'Image'), margin, y);
+              y += 6;
+              try {
+                doc.addImage(att.uriOrPath, info.format, margin, y, drawW, drawH);
+                y += drawH + 10;
+                break;
+              } catch {
+                // Fallback below
+              }
+            }
+          }
+          ensureSpace(18);
+          doc.setFont(sansFamily, 'normal');
+          doc.setFontSize(10);
+          doc.setTextColor(69, 39, 160);
+          const attLabel = `[Attachment: ${att.name || 'file'} · ${att.mimeType || 'file'} · ${formatFileSize(att.sizeBytes)}]`;
+          const attLines = doc.splitTextToSize(pdfText(attLabel), maxWidth) as string[];
+          attLines.forEach((l) => {
+            ensureSpace(14);
+            doc.text(l, margin, y);
+            y += 14;
+          });
+          doc.setTextColor(20);
+          y += 4;
+          break;
+        }
+      }
+    }
+
+    y += 10;
     ensureSpace(20);
     doc.setDrawColor(230);
     doc.line(margin, y, pageWidth - margin, y);
     y += 18;
-  });
+  }
 
   return doc.output('blob');
 }
@@ -414,7 +1224,6 @@ async function tryShareFile(blob: Blob, filename: string, mimeType: string): Pro
     return true;
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      // User dismissed share sheet intentionally
       return true;
     }
     return false;
@@ -447,7 +1256,6 @@ export async function deliverExportBlob(
         method: 'native',
       };
     }
-    // Fallback if running on an older native APK build without saveExportFile
     if (await tryShareFile(blob, filename, mimeType)) {
       return { filename, method: 'share' };
     }
@@ -489,7 +1297,8 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
     encryptionPassword,
   } = options;
 
-  const cleanBase = (filename || 'InkPad_Export').trim().replace(/[\\/:*?"<>|]+/g, '_') || 'InkPad_Export';
+  const cleanBase =
+    (filename || 'InkPad_Export').trim().replace(/[\\/:*?"<>|]+/g, '_') || 'InkPad_Export';
   const ext = EXT_MAP[format];
   const finalFilename = cleanBase.toLowerCase().endsWith(ext) ? cleanBase : `${cleanBase}${ext}`;
   const mimeType = MIME_MAP[format];
@@ -512,19 +1321,32 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
     blob = new Blob([textPayload], { type: mimeType });
   } else if (format === 'ZIP') {
     const zip = new JSZip();
+    let assetSeq = 1;
     notes.forEach((note, idx) => {
-      const safeName = (note.title || `note_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_');
-      const folderPrefix =
-        note.notebookName && note.notebookName !== 'Uncategorized'
-          ? `${note.notebookName.replace(/[^a-zA-Z0-9_-]/g, '_')}/`
-          : '';
-      zip.file(`${folderPrefix}${idx + 1}_${safeName}.md`, buildMarkdownNote(note, includeMetadata));
+      const safeName = sanitizeFilenameSegment(note.title || `note_${idx + 1}`, `note_${idx + 1}`);
+      const hasFolder = Boolean(note.notebookName && note.notebookName !== 'Uncategorized');
+      const folderPrefix = hasFolder
+        ? `${sanitizeFilenameSegment(note.notebookName, 'Folder')}/`
+        : '';
+      const mdAssetResolver = (hint: string, dataUrl: string): string | null => {
+        const parsed = parseDataUrlBytes(dataUrl);
+        if (!parsed) return null;
+        const safeHint = sanitizeFilenameSegment(hint.replace(/\.[^/.]+$/, ''), 'asset');
+        const assetExt = mimeToExtension(parsed.mime, hint);
+        const assetFileName = `${assetSeq++}_${safeHint}${assetExt}`;
+        zip.file(`assets/${assetFileName}`, parsed.bytes);
+        return hasFolder ? `../assets/${assetFileName}` : `assets/${assetFileName}`;
+      };
+      zip.file(
+        `${folderPrefix}${idx + 1}_${safeName}.md`,
+        buildMarkdownNote(note, includeMetadata, mdAssetResolver)
+      );
     });
-    const backupPayload = buildJsonPayload(notes, notebooks, tags, true);
+    const backupPayload = buildJsonPayload(notes, notebooks, tags, true, privateSafePasscode);
     zip.file('inkpad_backup.json', JSON.stringify(backupPayload, null, 2));
     blob = await zip.generateAsync({ type: 'blob' });
   } else {
-    blob = buildPdfBlob(notes, includeHeader, includeMetadata);
+    blob = await buildPdfBlob(notes, includeHeader, includeMetadata);
   }
 
   const cleanPass = encryptionPassword?.trim();

@@ -9,10 +9,12 @@ import React, {
 } from 'react';
 import {
   AppSettings,
+  ChecklistItem,
   DeleteNotebookAction,
   FilterState,
   NavSection,
   Note,
+  NoteBlock,
   Notebook,
   NoteHistory,
   NoteSortOrder,
@@ -21,39 +23,51 @@ import {
 } from '../types/models';
 import {
   appendHistorySnapshot,
+  compactAttachmentsForHistory,
+  compactBlocksForHistory,
   createEmptyDatabaseState,
   createEncryptedVault,
   DatabaseState,
+  DEFAULT_MINDMAP_PREFS,
+  DEFAULT_SETTINGS,
   deleteNotebooksBatchWithActionInState,
   deleteNotebookWithActionInState,
   hasEncryptedVault,
+  inspectStorageBootstrap,
   isPlainOptOutSet,
-  loadDatabaseState,
   loadEncryptedVault,
+  loadPlainMindMapPrefs,
   loadSettings,
+  MindMapPrefs,
   purgeOldTrashFromState,
-  saveDatabaseState,
-  saveEncryptedVaultWithKey,
+  rehydrateHistoryAttachments,
+  rehydrateHistoryBlocks,
+  saveDatabaseStateAsync,
+  saveDisplayThemePref,
+  saveEncryptedVaultWithKeyAsync,
+  savePlainMindMapPrefs,
   saveSettings,
   setPlainOptOut,
   sortNotesList,
+  StorageWriteResult,
 } from '../services/notesRepository';
 import {
   decryptTextWithKey,
   decryptWithPassphrase,
   encryptE2eeWorkspace,
   encryptE2eeWorkspaceWithKey,
+  hashPasscode,
   isE2eeWorkspaceEnvelope,
+  isHashedPasscode,
+  verifyPasscodeHash,
 } from '../services/cryptoService';
-import {
-  buildMigrationSampleMarkdown,
-  ParsedImportBundle,
-  parseContentToImportBundle,
-} from '../services/importService';
+import { ParsedImportBundle, parseJsonBundle } from '../services/importService';
 import { buildSampleMindMapData } from '../utils/mindMapLayout';
+import { extractRichNoteText } from '../utils/noteText';
 import {
   fetchLanMode,
   getCapacitorLanPlugin,
+  LanConflictError,
   LanStatus,
   loginLan,
   logoutLan,
@@ -90,6 +104,132 @@ function hydrateDatabaseState(raw: DatabaseState): DatabaseState {
   return changed ? { ...loaded, notes: syncedNotes } : loaded;
 }
 
+function mergeDatabaseStates(remote: DatabaseState, local: DatabaseState): DatabaseState {
+  const noteById = new Map<number, Note>();
+  remote.notes.forEach((n) => noteById.set(n.id, n));
+  local.notes.forEach((localNote) => {
+    const remoteNote = noteById.get(localNote.id);
+    if (!remoteNote) {
+      noteById.set(localNote.id, localNote);
+      return;
+    }
+    const localTime = Math.max(localNote.updatedTimestamp || 0, localNote.trashedTimestamp || 0);
+    const remoteTime = Math.max(remoteNote.updatedTimestamp || 0, remoteNote.trashedTimestamp || 0);
+    if (localTime >= remoteTime) {
+      noteById.set(localNote.id, localNote);
+    }
+  });
+  const mergedNotes = Array.from(noteById.values()).sort(
+    (a, b) => b.updatedTimestamp - a.updatedTimestamp
+  );
+
+  const notebookById = new Map<number, Notebook>();
+  remote.notebooks.forEach((nb) => notebookById.set(nb.id, nb));
+  local.notebooks.forEach((nb) => {
+    if (!notebookById.has(nb.id)) {
+      notebookById.set(nb.id, nb);
+    }
+  });
+  const mergedNotebooks = Array.from(notebookById.values()).sort((a, b) =>
+    a.orderIndex !== b.orderIndex ? a.orderIndex - b.orderIndex : a.id - b.id
+  );
+
+  const tagByName = new Map<string, Tag>();
+  remote.tags.forEach((t) => tagByName.set(t.name.toLowerCase(), t));
+  local.tags.forEach((t) => {
+    const key = t.name.toLowerCase();
+    if (!tagByName.has(key)) {
+      tagByName.set(key, t);
+    }
+  });
+  const mergedTags = Array.from(tagByName.values());
+
+  const historyById = new Map<number, NoteHistory>();
+  remote.history.forEach((h) => historyById.set(h.id, h));
+  local.history.forEach((h) => {
+    if (!historyById.has(h.id)) {
+      historyById.set(h.id, h);
+    }
+  });
+  const mergedHistory = Array.from(historyById.values()).sort(
+    (a, b) => b.timestamp - a.timestamp
+  );
+
+  return hydrateDatabaseState({
+    notes: mergedNotes,
+    notebooks: mergedNotebooks,
+    tags: mergedTags,
+    history: mergedHistory,
+    nextId: Math.max(remote.nextId || 1, local.nextId || 1),
+    ...(remote.privateSafePasscode || local.privateSafePasscode
+      ? { privateSafePasscode: remote.privateSafePasscode || local.privateSafePasscode }
+      : {}),
+  });
+}
+
+function mergeDatabaseStates(remote: DatabaseState, local: DatabaseState): DatabaseState {
+  const noteById = new Map<number, Note>();
+  remote.notes.forEach((n) => noteById.set(n.id, n));
+  local.notes.forEach((localNote) => {
+    const remoteNote = noteById.get(localNote.id);
+    if (!remoteNote) {
+      noteById.set(localNote.id, localNote);
+      return;
+    }
+    const localTime = Math.max(localNote.updatedTimestamp || 0, localNote.trashedTimestamp || 0);
+    const remoteTime = Math.max(remoteNote.updatedTimestamp || 0, remoteNote.trashedTimestamp || 0);
+    if (localTime >= remoteTime) {
+      noteById.set(localNote.id, localNote);
+    }
+  });
+  const mergedNotes = Array.from(noteById.values()).sort(
+    (a, b) => b.updatedTimestamp - a.updatedTimestamp
+  );
+
+  const notebookById = new Map<number, Notebook>();
+  remote.notebooks.forEach((nb) => notebookById.set(nb.id, nb));
+  local.notebooks.forEach((nb) => {
+    if (!notebookById.has(nb.id)) {
+      notebookById.set(nb.id, nb);
+    }
+  });
+  const mergedNotebooks = Array.from(notebookById.values()).sort((a, b) =>
+    a.orderIndex !== b.orderIndex ? a.orderIndex - b.orderIndex : a.id - b.id
+  );
+
+  const tagByName = new Map<string, Tag>();
+  remote.tags.forEach((t) => tagByName.set(t.name.toLowerCase(), t));
+  local.tags.forEach((t) => {
+    const key = t.name.toLowerCase();
+    if (!tagByName.has(key)) {
+      tagByName.set(key, t);
+    }
+  });
+  const mergedTags = Array.from(tagByName.values());
+
+  const historyById = new Map<number, NoteHistory>();
+  remote.history.forEach((h) => historyById.set(h.id, h));
+  local.history.forEach((h) => {
+    if (!historyById.has(h.id)) {
+      historyById.set(h.id, h);
+    }
+  });
+  const mergedHistory = Array.from(historyById.values()).sort(
+    (a, b) => b.timestamp - a.timestamp
+  );
+
+  return hydrateDatabaseState({
+    notes: mergedNotes,
+    notebooks: mergedNotebooks,
+    tags: mergedTags,
+    history: mergedHistory,
+    nextId: Math.max(remote.nextId || 1, local.nextId || 1),
+    ...(remote.privateSafePasscode || local.privateSafePasscode
+      ? { privateSafePasscode: remote.privateSafePasscode || local.privateSafePasscode }
+      : {}),
+  });
+}
+
 interface NotesContextValue {
   settings: AppSettings;
   isDarkTheme: boolean;
@@ -119,7 +259,8 @@ interface NotesContextValue {
   setSortOrder: (sortOrder: NoteSortOrder) => void;
   toggleViewMode: () => void;
   getNoteById: (id: number) => Note | undefined;
-  saveNote: (note: Partial<Note> & { id?: number }) => number;
+  saveNote: (note: Partial<Note> & { id?: number }, options?: { skipHistory?: boolean }) => number;
+  changeNoteColor: (noteId: number, colorHex: string) => void;
   togglePinNote: (noteId: number) => void;
   toggleFavoriteNote: (noteId: number) => void;
   moveNoteToTrash: (noteId: number) => void;
@@ -153,14 +294,20 @@ interface NotesContextValue {
   deleteTag: (tagId: number) => void;
   deleteTags: (tagIds: number[]) => void;
   updateSettings: (newSettings: AppSettings) => void;
-  setPrivateSafePasscode: (passcode: string) => void;
+  mindMapPrefs: MindMapPrefs;
+  updateMindMapPrefs: (
+    updater: MindMapPrefs | ((prev: MindMapPrefs) => MindMapPrefs)
+  ) => void;
+  setPrivateSafePasscode: (
+    passcode: string,
+    options?: { keepLockState?: boolean }
+  ) => void;
+  verifyPrivateSafePasscode: (passcode: string) => boolean;
   unlockPrivateSafe: (passcode: string) => boolean;
   lockPrivateSafe: () => void;
   getHistoryForNote: (noteId: number) => NoteHistory[];
   revertNoteToHistory: (noteId: number, historyId: number) => Note | null;
   saveManualHistorySnapshot: (note: Partial<Note> & { id: number }, summary?: string) => void;
-  importFiles: (files: FileList | File[], targetNotebookName?: string) => Promise<number>;
-  importLocalNotes: (sourceType: string, targetNotebookName: string, count: number) => number;
   restoreFullBackupJson: (jsonString: string) => number;
   seedSampleMindMapWorkspace: () => void;
   linkNotes: (noteIdA: number, noteIdB: number) => void;
@@ -196,6 +343,8 @@ const NotesContext = createContext<NotesContextValue | null>(null);
 
 export function NotesProvider({ children }: { children: React.ReactNode }) {
   const [vaultEncrypted, setVaultEncrypted] = useState<boolean>(() => hasEncryptedVault());
+  const [plainOptOutState, setPlainOptOutState] = useState<boolean>(() => isPlainOptOutSet());
+  const [storageBootstrapped, setStorageBootstrapped] = useState<boolean>(false);
   const [vaultMode, setVaultMode] = useState<VaultMode>('checking');
   const vaultKeyRef = useRef<{ key: Uint8Array; saltBase64: string } | null>(null);
   const vaultEncryptedRef = useRef<boolean>(vaultEncrypted);
@@ -203,12 +352,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const vaultModeRef = useRef<VaultMode>(vaultMode);
   vaultModeRef.current = vaultMode;
 
-  const [db, setDb] = useState<DatabaseState>(() => {
-    if (hasEncryptedVault()) {
-      return createEmptyDatabaseState();
-    }
-    return hydrateDatabaseState(loadDatabaseState());
-  });
+  const [db, setDb] = useState<DatabaseState>(() => createEmptyDatabaseState());
   const nextIdRef = useRef<number>(db.nextId);
   useEffect(() => {
     if (db.nextId > nextIdRef.current) {
@@ -216,6 +360,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     }
   }, [db.nextId]);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [mindMapPrefs, setMindMapPrefs] = useState<MindMapPrefs>(() =>
+    hasEncryptedVault() ? { ...DEFAULT_MINDMAP_PREFS } : loadPlainMindMapPrefs()
+  );
   const [currentSection, setCurrentSection] = useState<NavSection>('ALL_NOTES');
   const [filterState, setFilterState] = useState<FilterState>(() => ({
     searchQuery: '',
@@ -234,6 +381,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   // Local Network (LAN) sharing & E2EE state (tokens & derived keys strictly kept in memory only)
   const [lanModeReady, setLanModeReady] = useState(() => Boolean(getCapacitorLanPlugin()));
   const [isLanClient, setIsLanClient] = useState(false);
+  const isLanClientRef = useRef<boolean>(false);
+  isLanClientRef.current = isLanClient;
   const [lanClientUnlocked, setLanClientUnlocked] = useState(false);
   const [lanStatus, setLanStatus] = useState<LanStatus | null>(null);
   const [lanToken, setLanToken] = useState<string | null>(null);
@@ -251,10 +400,61 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const backHandlerSeqRef = useRef<number>(1);
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
+  const mindMapPrefsRef = useRef<MindMapPrefs>(mindMapPrefs);
+  mindMapPrefsRef.current = mindMapPrefs;
+  const lastQuotaWarnAtRef = useRef<number>(0);
+  const pendingPersistTimerRef = useRef<number | null>(null);
 
-  // Resolve initial local vault lock/setup state once LAN role is determined
+  const reportStorageWriteResult = useCallback((result: StorageWriteResult) => {
+    if (result.ok) return;
+    const now = Date.now();
+    if (now - lastQuotaWarnAtRef.current < 8000) return;
+    lastQuotaWarnAtRef.current = now;
+    setToastMessage(
+      result.error ||
+        'Device storage limit reached. Export a backup or remove very large attachments.'
+    );
+  }, []);
+
+  // Bootstrap high-capacity IndexedDB storage and migrate any legacy localStorage data
   useEffect(() => {
-    if (!lanModeReady) return;
+    let cancelled = false;
+    void inspectStorageBootstrap()
+      .then((boot) => {
+        if (cancelled) return;
+        setSettings(boot.settings);
+        setMindMapPrefs(boot.mindMapPrefs);
+        setFilterState((prev) => ({
+          ...prev,
+          viewMode: boot.settings.defaultNoteViewMode,
+        }));
+        setPlainOptOutState(boot.plainOptOut);
+        setVaultEncrypted(boot.vaultEncrypted);
+        if (!boot.vaultEncrypted && !isLanClientRef.current) {
+          const hydrated = hydrateDatabaseState(boot.initialDb);
+          if (
+            boot.settings.privateSafePasscode &&
+            hydrated.privateSafePasscode !== boot.settings.privateSafePasscode
+          ) {
+            hydrated.privateSafePasscode = boot.settings.privateSafePasscode;
+          }
+          nextIdRef.current = Math.max(1, hydrated.nextId);
+          setDb(hydrated);
+        }
+        setStorageBootstrapped(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setStorageBootstrapped(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Resolve initial local vault lock/setup state once LAN role and storage bootstrap are ready
+  useEffect(() => {
+    if (!lanModeReady || !storageBootstrapped) return;
     if (isLanClient) {
       setVaultMode('unlocked');
       return;
@@ -264,55 +464,116 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       setVaultMode('unlocked');
       return;
     }
-    if (hasEncryptedVault()) {
+    if (vaultEncryptedRef.current) {
       setVaultEncrypted(true);
       setVaultMode('locked');
       return;
     }
-    if (isPlainOptOutSet()) {
+    if (plainOptOutState) {
       setVaultEncrypted(false);
       setVaultMode('unlocked');
       return;
     }
     setVaultEncrypted(false);
     setVaultMode('setup');
-  }, [lanModeReady, isLanClient]);
+  }, [lanModeReady, storageBootstrapped, isLanClient, plainOptOutState]);
 
   const flushLocalPersistence = useCallback(() => {
-    if (!lanModeReady || isLanClient || vaultModeRef.current !== 'unlocked') {
+    if (pendingPersistTimerRef.current !== null) {
+      window.clearTimeout(pendingPersistTimerRef.current);
+      pendingPersistTimerRef.current = null;
+    }
+    if (!lanModeReady || !storageBootstrapped || isLanClient || vaultModeRef.current !== 'unlocked') {
       return;
     }
+    const snapshot = dbRef.current;
     if (vaultEncryptedRef.current) {
-      if (vaultKeyRef.current) {
-        saveEncryptedVaultWithKey(
-          dbRef.current,
-          vaultKeyRef.current.key,
-          vaultKeyRef.current.saltBase64
-        );
+      const activeKey = vaultKeyRef.current;
+      if (activeKey) {
+        void saveEncryptedVaultWithKeyAsync(snapshot, activeKey.key, activeKey.saltBase64, {
+          vaultSettings: settingsRef.current,
+          mindMapPrefs: mindMapPrefsRef.current,
+        }).then(reportStorageWriteResult);
       }
       return;
     }
-    saveDatabaseState(dbRef.current);
-  }, [lanModeReady, isLanClient]);
+    void saveDatabaseStateAsync(snapshot).then(reportStorageWriteResult);
+  }, [lanModeReady, storageBootstrapped, isLanClient, reportStorageWriteResult]);
 
-  // Persist database state locally ONLY on host when unlocked (encrypted vault or explicit plaintext opt-out)
+  // Persist plaintext database state locally in IndexedDB ONLY on host when unlocked and unencrypted
   useEffect(() => {
-    if (!lanModeReady || isLanClient || vaultMode !== 'unlocked') return;
-    if (vaultEncrypted) {
-      if (!vaultKeyRef.current) return;
-      const timer = window.setTimeout(() => {
-        if (vaultKeyRef.current) {
-          saveEncryptedVaultWithKey(
-            dbRef.current,
-            vaultKeyRef.current.key,
-            vaultKeyRef.current.saltBase64
-          );
-        }
-      }, 150);
-      return () => window.clearTimeout(timer);
+    if (
+      !lanModeReady ||
+      !storageBootstrapped ||
+      isLanClient ||
+      vaultMode !== 'unlocked' ||
+      vaultEncrypted
+    ) {
+      return;
     }
-    saveDatabaseState(db);
-  }, [db, lanModeReady, isLanClient, vaultMode, vaultEncrypted]);
+    const snapshot = db;
+    const timer = window.setTimeout(() => {
+      pendingPersistTimerRef.current = null;
+      void saveDatabaseStateAsync(snapshot).then(reportStorageWriteResult);
+    }, 100);
+    pendingPersistTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (pendingPersistTimerRef.current === timer) {
+        pendingPersistTimerRef.current = null;
+      }
+    };
+  }, [
+    db,
+    lanModeReady,
+    storageBootstrapped,
+    isLanClient,
+    vaultMode,
+    vaultEncrypted,
+    reportStorageWriteResult,
+  ]);
+
+  // Persist encrypted vault (DB + settings + MindMap prefs) when vault encryption is enabled
+  useEffect(() => {
+    if (
+      !lanModeReady ||
+      !storageBootstrapped ||
+      isLanClient ||
+      vaultMode !== 'unlocked' ||
+      !vaultEncrypted
+    ) {
+      return;
+    }
+    const activeKey = vaultKeyRef.current;
+    if (!activeKey) return;
+    const snapshot = db;
+    const vaultSettings = settings;
+    const prefsSnapshot = mindMapPrefs;
+    const timer = window.setTimeout(() => {
+      pendingPersistTimerRef.current = null;
+      void saveEncryptedVaultWithKeyAsync(snapshot, activeKey.key, activeKey.saltBase64, {
+        vaultSettings,
+        mindMapPrefs: prefsSnapshot,
+      }).then(reportStorageWriteResult);
+    }, 100);
+    pendingPersistTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (pendingPersistTimerRef.current === timer) {
+        pendingPersistTimerRef.current = null;
+      }
+    };
+  }, [
+    db,
+    settings,
+    mindMapPrefs,
+    lanModeReady,
+    storageBootstrapped,
+    isLanClient,
+    vaultMode,
+    vaultEncrypted,
+    reportStorageWriteResult,
+  ]);
 
   // Flush pending encrypted vault save before tab hides/unloads
   useEffect(() => {
@@ -323,9 +584,11 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       }
     };
     window.addEventListener('pagehide', flushLocalPersistence);
+    window.addEventListener('beforeunload', flushLocalPersistence);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('pagehide', flushLocalPersistence);
+      window.removeEventListener('beforeunload', flushLocalPersistence);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [flushLocalPersistence]);
@@ -471,10 +734,11 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const filteredNotes = useMemo(() => {
     const q = filterState.searchQuery.trim().toLowerCase();
     const filtered = rawNotes.filter((note) => {
+      const richText = q ? extractRichNoteText(note, { includeAttachmentNames: true }).toLowerCase() : '';
       const matchesQuery =
         !q ||
         note.title.toLowerCase().includes(q) ||
-        note.content.toLowerCase().includes(q) ||
+        richText.includes(q) ||
         note.tagsCsv.toLowerCase().includes(q) ||
         note.notebookName.toLowerCase().includes(q);
       const matchesNotebook =
@@ -540,119 +804,146 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     [db.notes]
   );
 
-  const saveNote = useCallback((noteInput: Partial<Note> & { id?: number }): number => {
-    const isCreating = !noteInput.id || noteInput.id === 0;
-    const allocatedId = isCreating ? nextIdRef.current++ : (noteInput.id as number);
-    setDb((prev) => {
-      const now = Date.now();
-      let nextState = prev;
-      let finalNote: Note;
+  const saveNote = useCallback(
+    (
+      noteInput: Partial<Note> & { id?: number },
+      options?: { skipHistory?: boolean }
+    ): number => {
+      const isCreating = !noteInput.id || noteInput.id === 0;
+      const allocatedId = isCreating ? nextIdRef.current++ : (noteInput.id as number);
+      setDb((prev) => {
+        const now = Date.now();
+        let nextState = prev;
+        let finalNote: Note;
 
-      if (isCreating) {
-        const newId = Math.max(allocatedId, prev.nextId);
-        nextIdRef.current = Math.max(nextIdRef.current, newId + 1);
-        const targetNb =
-          noteInput.notebookId !== null && noteInput.notebookId !== undefined
-            ? prev.notebooks.find((nb) => nb.id === noteInput.notebookId)
-            : undefined;
-        finalNote = {
-          id: newId,
-          title: noteInput.title ?? '',
-          content: noteInput.content ?? '',
-          type: noteInput.type ?? 'TEXT',
-          notebookId: targetNb ? targetNb.id : (noteInput.notebookId ?? null),
-          notebookName: targetNb ? targetNb.name : (noteInput.notebookName ?? 'Uncategorized'),
-          tagsCsv: noteInput.tagsCsv ?? '',
-          colorHex: targetNb ? targetNb.colorHex : (noteInput.colorHex ?? '#FFFFFF'),
-          isPinned: noteInput.isPinned ?? false,
-          isFavorite: noteInput.isFavorite ?? false,
-          isArchived: noteInput.isArchived ?? false,
-          isPrivate: noteInput.isPrivate ?? false,
-          isInTrash: noteInput.isInTrash ?? false,
-          trashedTimestamp: noteInput.trashedTimestamp ?? 0,
-          createdTimestamp: noteInput.createdTimestamp ?? now,
-          updatedTimestamp: now,
-          checklistJson: noteInput.checklistJson ?? '[]',
-          attachmentsJson: noteInput.attachmentsJson ?? '[]',
-          sketchPath: noteInput.sketchPath ?? null,
-          smartCardMetaJson: noteInput.smartCardMetaJson ?? null,
-          tableDataJson: noteInput.tableDataJson ?? null,
-          codeBlocksJson: noteInput.codeBlocksJson ?? null,
-          blocksJson: noteInput.blocksJson ?? null,
-          fontName: noteInput.fontName ?? null,
-          fontSizeSp: noteInput.fontSizeSp ?? null,
-          linkedNoteIds: noteInput.linkedNoteIds ?? [],
-        };
-        nextState = {
-          ...prev,
-          notes: [finalNote, ...prev.notes],
-          nextId: Math.max(prev.nextId + 1, newId + 1),
-        };
-      } else {
-        const existing = prev.notes.find((n) => n.id === noteInput.id);
-        if (!existing) return prev;
-        const nextNotebookId =
-          noteInput.notebookId !== undefined ? noteInput.notebookId : existing.notebookId;
-        const targetNb =
-          nextNotebookId !== null
-            ? prev.notebooks.find((nb) => nb.id === nextNotebookId)
-            : undefined;
-        finalNote = {
-          ...existing,
-          ...noteInput,
-          id: existing.id,
-          notebookId: targetNb ? targetNb.id : nextNotebookId,
-          notebookName: targetNb
-            ? targetNb.name
-            : noteInput.notebookName ?? existing.notebookName,
-          colorHex: targetNb
-            ? targetNb.colorHex
-            : noteInput.colorHex ?? existing.colorHex,
-          updatedTimestamp: now,
-        };
-        nextState = {
-          ...prev,
-          notes: prev.notes.map((n) => (n.id === existing.id ? finalNote : n)),
-        };
-      }
-
-      if (finalNote.title.trim() || finalNote.content.trim() || finalNote.checklistJson !== '[]') {
-        nextState = appendHistorySnapshot(
-          nextState,
-          finalNote,
-          !noteInput.id || noteInput.id === 0 ? 'Created Note' : 'Saved Edits'
-        );
-      }
-
-      // Sync any new tags in tagsCsv into tags table automatically if not present
-      if (finalNote.tagsCsv.trim()) {
-        const existingNames = new Set(nextState.tags.map((t) => t.name.toLowerCase()));
-        let currentNextId = nextState.nextId;
-        const addedTags: Tag[] = [];
-        finalNote.tagsCsv.split(',').forEach((raw) => {
-          const clean = raw.trim();
-          if (clean && !existingNames.has(clean.toLowerCase())) {
-            existingNames.add(clean.toLowerCase());
-            addedTags.push({
-              id: currentNextId++,
-              name: clean,
-              colorHex: '#FFB74D',
-              noteCount: 1,
-            });
-          }
-        });
-        if (addedTags.length > 0) {
+        if (isCreating) {
+          const newId = Math.max(allocatedId, prev.nextId);
+          nextIdRef.current = Math.max(nextIdRef.current, newId + 1);
+          const targetNb =
+            noteInput.notebookId !== null && noteInput.notebookId !== undefined
+              ? prev.notebooks.find((nb) => nb.id === noteInput.notebookId)
+              : undefined;
+          finalNote = {
+            id: newId,
+            title: noteInput.title ?? '',
+            content: noteInput.content ?? '',
+            type: noteInput.type ?? 'TEXT',
+            notebookId: targetNb ? targetNb.id : (noteInput.notebookId ?? null),
+            notebookName: targetNb ? targetNb.name : (noteInput.notebookName ?? 'Uncategorized'),
+            tagsCsv: noteInput.tagsCsv ?? '',
+            colorHex: targetNb ? targetNb.colorHex : (noteInput.colorHex ?? '#FFFFFF'),
+            isPinned: noteInput.isPinned ?? false,
+            isFavorite: noteInput.isFavorite ?? false,
+            isArchived: noteInput.isArchived ?? false,
+            isPrivate: noteInput.isPrivate ?? false,
+            isInTrash: noteInput.isInTrash ?? false,
+            trashedTimestamp: noteInput.trashedTimestamp ?? 0,
+            createdTimestamp: noteInput.createdTimestamp ?? now,
+            updatedTimestamp: now,
+            checklistJson: noteInput.checklistJson ?? '[]',
+            attachmentsJson: noteInput.attachmentsJson ?? '[]',
+            sketchPath: noteInput.sketchPath ?? null,
+            smartCardMetaJson: noteInput.smartCardMetaJson ?? null,
+            tableDataJson: noteInput.tableDataJson ?? null,
+            codeBlocksJson: noteInput.codeBlocksJson ?? null,
+            blocksJson: noteInput.blocksJson ?? null,
+            fontName: noteInput.fontName ?? null,
+            fontSizeSp: noteInput.fontSizeSp ?? null,
+            linkedNoteIds: noteInput.linkedNoteIds ?? [],
+          };
           nextState = {
-            ...nextState,
-            tags: [...nextState.tags, ...addedTags],
-            nextId: currentNextId,
+            ...prev,
+            notes: [finalNote, ...prev.notes],
+            nextId: Math.max(prev.nextId + 1, newId + 1),
+          };
+        } else {
+          const existing = prev.notes.find((n) => n.id === noteInput.id);
+          if (!existing) return prev;
+          const nextNotebookId =
+            noteInput.notebookId !== undefined ? noteInput.notebookId : existing.notebookId;
+          const targetNb =
+            nextNotebookId !== null
+              ? prev.notebooks.find((nb) => nb.id === nextNotebookId)
+              : undefined;
+          finalNote = {
+            ...existing,
+            ...noteInput,
+            id: existing.id,
+            notebookId: targetNb ? targetNb.id : nextNotebookId,
+            notebookName: targetNb
+              ? targetNb.name
+              : noteInput.notebookName ?? existing.notebookName,
+            colorHex: targetNb
+              ? targetNb.colorHex
+              : noteInput.colorHex ?? existing.colorHex,
+            updatedTimestamp: now,
+          };
+          nextState = {
+            ...prev,
+            notes: prev.notes.map((n) => (n.id === existing.id ? finalNote : n)),
           };
         }
-      }
 
-      return nextState;
-    });
-    return allocatedId;
+        const hasMeaningfulContent =
+          Boolean(finalNote.title.trim()) ||
+          Boolean(finalNote.content.trim()) ||
+          finalNote.checklistJson !== '[]';
+        const hasExistingHistory = nextState.history.some(
+          (h) => h.noteId === finalNote.id
+        );
+        if (hasMeaningfulContent && (!options?.skipHistory || !hasExistingHistory)) {
+          nextState = appendHistorySnapshot(
+            nextState,
+            finalNote,
+            isCreating ? 'Created Note' : 'Saved Edits'
+          );
+        }
+
+        // Sync any new tags in tagsCsv into tags table automatically if not present
+        if (finalNote.tagsCsv.trim()) {
+          const existingNames = new Set(nextState.tags.map((t) => t.name.toLowerCase()));
+          let currentNextId = nextState.nextId;
+          const addedTags: Tag[] = [];
+          finalNote.tagsCsv.split(',').forEach((raw) => {
+            const clean = raw.trim();
+            if (clean && !existingNames.has(clean.toLowerCase())) {
+              existingNames.add(clean.toLowerCase());
+              addedTags.push({
+                id: currentNextId++,
+                name: clean,
+                colorHex: '#FFB74D',
+                noteCount: 1,
+              });
+            }
+          });
+          if (addedTags.length > 0) {
+            nextState = {
+              ...nextState,
+              tags: [...nextState.tags, ...addedTags],
+              nextId: currentNextId,
+            };
+          }
+        }
+
+        return nextState;
+      });
+      return allocatedId;
+    },
+    []
+  );
+
+  const changeNoteColor = useCallback((noteId: number, colorHex: string) => {
+    setDb((prev) => ({
+      ...prev,
+      notes: prev.notes.map((n) => (n.id === noteId ? { ...n, colorHex } : n)),
+    }));
+  }, []);
+
+  const changeNoteColor = useCallback((noteId: number, colorHex: string) => {
+    setDb((prev) => ({
+      ...prev,
+      notes: prev.notes.map((n) => (n.id === noteId ? { ...n, colorHex } : n)),
+    }));
   }, []);
 
   const togglePinNote = useCallback(
@@ -1021,10 +1312,26 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           .filter((t) => idSet.has(t.id))
           .map((t) => t.name.toLowerCase())
       );
-      setDb((prev) => ({
-        ...prev,
-        tags: prev.tags.filter((t) => !idSet.has(t.id)),
-      }));
+      setDb((prev) => {
+        const namesToRemove = new Set([
+          ...deletedNames,
+          ...prev.tags.filter((t) => idSet.has(t.id)).map((t) => t.name.toLowerCase()),
+        ]);
+        return {
+          ...prev,
+          tags: prev.tags.filter((t) => !idSet.has(t.id)),
+          notes: prev.notes.map((n) => {
+            if (!n.tagsCsv.trim()) return n;
+            const parts = n.tagsCsv
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean);
+            const kept = parts.filter((t) => !namesToRemove.has(t.toLowerCase()));
+            if (kept.length === parts.length) return n;
+            return { ...n, tagsCsv: kept.join(', ') };
+          }),
+        };
+      });
       setFilterState((prev) =>
         prev.selectedTag && deletedNames.has(prev.selectedTag.toLowerCase())
           ? { ...prev, selectedTag: null }
@@ -1046,29 +1353,93 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const updateSettings = useCallback(
     (newSettings: AppSettings) => {
-      setSettings(newSettings);
-      saveSettings(newSettings);
+      const normalized =
+        newSettings.privateSafePasscode && !isHashedPasscode(newSettings.privateSafePasscode)
+          ? {
+              ...newSettings,
+              privateSafePasscode: hashPasscode(newSettings.privateSafePasscode),
+            }
+          : newSettings;
+      setSettings(normalized);
+      if (vaultEncryptedRef.current) {
+        saveDisplayThemePref(normalized);
+      } else if (!isLanClientRef.current) {
+        const res = saveSettings(normalized);
+        if (!res.ok) {
+          reportStorageWriteResult(res);
+          return;
+        }
+      }
+      if (
+        normalized.privateSafePasscode !== dbRef.current.privateSafePasscode &&
+        !isLanClientRef.current
+      ) {
+        setDb((prev) => ({
+          ...prev,
+          privateSafePasscode: normalized.privateSafePasscode || undefined,
+        }));
+      }
       emitToast('Settings updated');
     },
-    [emitToast]
+    [emitToast, reportStorageWriteResult]
+  );
+
+  const updateMindMapPrefs = useCallback(
+    (updater: MindMapPrefs | ((prev: MindMapPrefs) => MindMapPrefs)) => {
+      setMindMapPrefs((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        mindMapPrefsRef.current = next;
+        if (!vaultEncryptedRef.current && !isLanClientRef.current) {
+          savePlainMindMapPrefs(next);
+        }
+        return next;
+      });
+    },
+    []
   );
 
   const setPrivateSafePasscode = useCallback(
-    (passcode: string) => {
+    (passcode: string, options?: { keepLockState?: boolean }) => {
+      if (isLanClientRef.current && !settingsRef.current.privateSafePasscode) {
+        emitToast('PrivateSafe passcode must be set on the host device');
+        return;
+      }
+      const hashed = hashPasscode(passcode);
       setSettings((prev) => {
-        const updated = { ...prev, privateSafePasscode: passcode };
-        saveSettings(updated);
+        const updated = { ...prev, privateSafePasscode: hashed };
+        if (!vaultEncryptedRef.current && !isLanClientRef.current) {
+          const res = saveSettings(updated);
+          if (!res.ok) {
+            reportStorageWriteResult(res);
+          }
+        }
         return updated;
       });
-      setIsPrivateSafeUnlocked(true);
-      emitToast('PrivateSafe passcode set');
+      setDb((prev) => ({ ...prev, privateSafePasscode: hashed }));
+      if (!options?.keepLockState) {
+        setIsPrivateSafeUnlocked(true);
+      }
+      emitToast(
+        options?.keepLockState ? 'PrivateSafe passcode updated' : 'PrivateSafe passcode set'
+      );
     },
-    [emitToast]
+    [emitToast, reportStorageWriteResult]
+  );
+
+  const verifyPrivateSafePasscode = useCallback(
+    (passcode: string): boolean => {
+      if (!settings.privateSafePasscode) return true;
+      return verifyPasscodeHash(passcode, settings.privateSafePasscode);
+    },
+    [settings.privateSafePasscode]
   );
 
   const unlockPrivateSafe = useCallback(
     (passcode: string): boolean => {
-      if (!settings.privateSafePasscode || passcode === settings.privateSafePasscode) {
+      if (
+        !settings.privateSafePasscode ||
+        verifyPasscodeHash(passcode, settings.privateSafePasscode)
+      ) {
         setIsPrivateSafeUnlocked(true);
         emitToast('PrivateSafe unlocked');
         return true;
@@ -1117,9 +1488,11 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
               updatedTimestamp: Date.now(),
               checklistJson: noteInput.checklistJson ?? '[]',
               attachmentsJson: noteInput.attachmentsJson ?? '[]',
-              sketchPath: null,
-              smartCardMetaJson: null,
-              tableDataJson: null,
+              sketchPath: noteInput.sketchPath ?? null,
+              smartCardMetaJson: noteInput.smartCardMetaJson ?? null,
+              tableDataJson: noteInput.tableDataJson ?? null,
+              codeBlocksJson: noteInput.codeBlocksJson ?? null,
+              blocksJson: noteInput.blocksJson ?? null,
               fontName: null,
               fontSizeSp: null,
             };
@@ -1131,7 +1504,12 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           title: targetNote.title,
           content: targetNote.content,
           checklistJson: targetNote.checklistJson,
-          attachmentsJson: targetNote.attachmentsJson,
+          attachmentsJson: compactAttachmentsForHistory(targetNote.attachmentsJson),
+          sketchPath: targetNote.sketchPath ?? null,
+          smartCardMetaJson: targetNote.smartCardMetaJson ?? null,
+          tableDataJson: targetNote.tableDataJson ?? null,
+          codeBlocksJson: targetNote.codeBlocksJson ?? null,
+          blocksJson: compactBlocksForHistory(targetNote.blocksJson),
           tagsCsv: targetNote.tagsCsv,
           colorHex: targetNote.colorHex,
           fontName: targetNote.fontName,
@@ -1158,12 +1536,39 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         if (!currentNote || !historyItem) return prev;
 
         const withBackup = appendHistorySnapshot(prev, currentNote, 'Pre-restore Backup');
+        const hasBlockSnapshot = historyItem.blocksJson !== undefined;
         const restoredNote: Note = {
           ...currentNote,
           title: historyItem.title,
           content: historyItem.content,
           checklistJson: historyItem.checklistJson,
-          attachmentsJson: historyItem.attachmentsJson,
+          attachmentsJson: rehydrateHistoryAttachments(
+            historyItem.attachmentsJson,
+            currentNote.attachmentsJson
+          ),
+          sketchPath:
+            historyItem.sketchPath !== undefined
+              ? historyItem.sketchPath
+              : currentNote.sketchPath,
+          smartCardMetaJson:
+            historyItem.smartCardMetaJson !== undefined
+              ? historyItem.smartCardMetaJson
+              : currentNote.smartCardMetaJson,
+          tableDataJson:
+            historyItem.tableDataJson !== undefined
+              ? historyItem.tableDataJson
+              : currentNote.tableDataJson,
+          codeBlocksJson:
+            historyItem.codeBlocksJson !== undefined
+              ? historyItem.codeBlocksJson
+              : currentNote.codeBlocksJson,
+          blocksJson: hasBlockSnapshot
+            ? rehydrateHistoryBlocks(
+                historyItem.blocksJson,
+                currentNote.blocksJson,
+                currentNote.attachmentsJson
+              )
+            : null,
           tagsCsv: historyItem.tagsCsv,
           colorHex: historyItem.colorHex,
           fontName: historyItem.fontName,
@@ -1282,6 +1687,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             sketchPath: p.sketchPath ?? null,
             smartCardMetaJson: p.smartCardMetaJson ?? null,
             tableDataJson: p.tableDataJson ?? null,
+            codeBlocksJson: p.codeBlocksJson ?? null,
+            blocksJson: p.blocksJson ?? null,
             fontName: p.fontName ?? null,
             fontSizeSp: p.fontSizeSp ?? null,
             linkedNoteIds: remappedLinks,
@@ -1331,64 +1738,23 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const importFiles = useCallback(
-    async (files: FileList | File[], targetNotebookName = 'Imported Notes'): Promise<number> => {
-      const fileArray = Array.from(files);
-      const mergedBundle: ParsedImportBundle = {
-        notes: [],
-        notebooks: [],
-        tags: [],
-      };
-      for (const file of fileArray) {
-        const text = await file.text();
-        const bundle = parseContentToImportBundle(text, file.name, targetNotebookName);
-        mergedBundle.notes.push(...bundle.notes);
-        mergedBundle.notebooks.push(...bundle.notebooks);
-        mergedBundle.tags.push(...bundle.tags);
-        if (bundle.privateSafePasscode && !mergedBundle.privateSafePasscode) {
-          mergedBundle.privateSafePasscode = bundle.privateSafePasscode;
-        }
-      }
-      if (mergedBundle.privateSafePasscode && !settingsRef.current.privateSafePasscode) {
-        const updatedSettings = {
-          ...settingsRef.current,
-          privateSafePasscode: mergedBundle.privateSafePasscode,
-        };
-        setSettings(updatedSettings);
-        saveSettings(updatedSettings);
-      }
-      const count = ingestParsedBundle(mergedBundle, targetNotebookName);
-      emitToast(`Imported ${count} note(s) across ${fileArray.length} file(s) offline`);
-      return count;
-    },
-    [emitToast, ingestParsedBundle]
-  );
-
-  const importLocalNotes = useCallback(
-    (sourceType: string, targetNotebookName: string, count: number): number => {
-      const md = buildMigrationSampleMarkdown(sourceType, count);
-      const bundle = parseContentToImportBundle(
-        md,
-        `Imported_${sourceType}.md`,
-        targetNotebookName
-      );
-      const savedCount = ingestParsedBundle(bundle, targetNotebookName);
-      emitToast(`Import completed: ${savedCount} note(s) added`);
-      return savedCount;
-    },
-    [emitToast, ingestParsedBundle]
-  );
-
   const restoreFullBackupJson = useCallback(
     (jsonString: string): number => {
-      const bundle = parseContentToImportBundle(jsonString, 'backup.json', 'Uncategorized');
+      const bundle = parseJsonBundle(jsonString, 'Uncategorized');
       if (bundle.privateSafePasscode && !settingsRef.current.privateSafePasscode) {
+        const storedPasscode = isHashedPasscode(bundle.privateSafePasscode)
+          ? bundle.privateSafePasscode
+          : hashPasscode(bundle.privateSafePasscode);
         const updatedSettings = {
           ...settingsRef.current,
-          privateSafePasscode: bundle.privateSafePasscode,
+          privateSafePasscode: storedPasscode,
         };
         setSettings(updatedSettings);
-        saveSettings(updatedSettings);
+        if (!vaultEncryptedRef.current && !isLanClientRef.current) {
+          const res = saveSettings(updatedSettings);
+          reportStorageWriteResult(res);
+        }
+        setDb((prev) => ({ ...prev, privateSafePasscode: storedPasscode }));
       }
       const count = ingestParsedBundle(bundle, 'Uncategorized');
       const privateCount = bundle.notes.filter((n) => n.isPrivate && !n.isInTrash).length;
@@ -1400,7 +1766,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       emitToast(`Restored ${count} note(s) with folders preserved${suffix}`);
       return count;
     },
-    [emitToast, ingestParsedBundle]
+    [emitToast, ingestParsedBundle, reportStorageWriteResult]
   );
 
   const seedSampleMindMapWorkspace = useCallback(() => {
@@ -1580,32 +1946,116 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         notes: prev.notes.map((n) => {
           if (n.id !== noteId) return n;
-          if (n.type === 'CHECKLIST') {
-            let list: { id: string; text: string; isChecked: boolean; indentLevel: number }[] = [];
+
+          let parsedChecklist: ChecklistItem[] = [];
+          try {
+            const parsed = JSON.parse(n.checklistJson || '[]');
+            if (Array.isArray(parsed)) parsedChecklist = parsed;
+          } catch {
+            parsedChecklist = [];
+          }
+
+          let parsedBlocks: NoteBlock[] | null = null;
+          if (n.blocksJson && n.blocksJson.trim()) {
             try {
-              const parsed = JSON.parse(n.checklistJson || '[]');
-              if (Array.isArray(parsed)) list = parsed;
+              const rawBlocks = JSON.parse(n.blocksJson);
+              if (Array.isArray(rawBlocks)) {
+                parsedBlocks = rawBlocks as NoteBlock[];
+              }
             } catch {
-              list = [];
+              parsedBlocks = null;
             }
-            list.push({
+          }
+
+          const hasChecklistBlock = Boolean(
+            parsedBlocks && parsedBlocks.some((b) => b.kind === 'CHECKLIST')
+          );
+          const isChecklistNote =
+            n.type === 'CHECKLIST' || parsedChecklist.length > 0 || hasChecklistBlock;
+
+          if (isChecklistNote) {
+            const newItem: ChecklistItem = {
               id: crypto.randomUUID(),
               text: clean,
               isChecked: false,
               indentLevel: 0,
-            });
+            };
+            const nextChecklist = [...parsedChecklist, newItem];
+            let nextBlocksJson = n.blocksJson ?? null;
+            if (parsedBlocks) {
+              let lastChecklistIdx = -1;
+              for (let i = parsedBlocks.length - 1; i >= 0; i--) {
+                if (parsedBlocks[i].kind === 'CHECKLIST') {
+                  lastChecklistIdx = i;
+                  break;
+                }
+              }
+              const updatedBlocks = [...parsedBlocks];
+              if (lastChecklistIdx >= 0) {
+                const targetBlock = updatedBlocks[lastChecklistIdx] as Extract<
+                  NoteBlock,
+                  { kind: 'CHECKLIST' }
+                >;
+                updatedBlocks[lastChecklistIdx] = {
+                  ...targetBlock,
+                  items: [...targetBlock.items, newItem],
+                };
+              } else {
+                updatedBlocks.push({
+                  id: crypto.randomUUID(),
+                  kind: 'CHECKLIST',
+                  items: [newItem],
+                });
+              }
+              nextBlocksJson = JSON.stringify(updatedBlocks);
+            }
             return {
               ...n,
-              checklistJson: JSON.stringify(list),
+              checklistJson: JSON.stringify(nextChecklist),
+              blocksJson: nextBlocksJson,
               updatedTimestamp: Date.now(),
             };
           }
+
           const nextContent = n.content.trim()
             ? `${n.content.trimEnd()}\n- ${clean}`
             : `- ${clean}`;
+          let nextBlocksJson = n.blocksJson ?? null;
+          if (parsedBlocks) {
+            let lastTextIdx = -1;
+            for (let i = parsedBlocks.length - 1; i >= 0; i--) {
+              if (parsedBlocks[i].kind === 'TEXT') {
+                lastTextIdx = i;
+                break;
+              }
+            }
+            const updatedBlocks = [...parsedBlocks];
+            if (lastTextIdx >= 0) {
+              const targetBlock = updatedBlocks[lastTextIdx] as Extract<
+                NoteBlock,
+                { kind: 'TEXT' }
+              >;
+              const existingText = targetBlock.text || '';
+              updatedBlocks[lastTextIdx] = {
+                ...targetBlock,
+                text: existingText.trim()
+                  ? `${existingText.trimEnd()}\n- ${clean}`
+                  : `- ${clean}`,
+              };
+            } else {
+              updatedBlocks.push({
+                id: crypto.randomUUID(),
+                kind: 'TEXT',
+                text: `- ${clean}`,
+              });
+            }
+            nextBlocksJson = JSON.stringify(updatedBlocks);
+          }
+
           return {
             ...n,
             content: nextContent,
+            blocksJson: nextBlocksJson,
             updatedTimestamp: Date.now(),
           };
         }),
@@ -1646,9 +2096,35 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     void refreshLanStatus();
   }, [refreshLanStatus]);
 
+  const syncPrivateSafePasscodeFromLan = useCallback((syncedDb: DatabaseState) => {
+    const incomingPasscode =
+      typeof syncedDb.privateSafePasscode === 'string'
+        ? syncedDb.privateSafePasscode.trim()
+        : '';
+    if (isLanClientRef.current) {
+      setSettings((prev) => {
+        if ((prev.privateSafePasscode || '') === incomingPasscode) return prev;
+        if (incomingPasscode && prev.privateSafePasscode !== incomingPasscode) {
+          setIsPrivateSafeUnlocked(false);
+        }
+        return { ...prev, privateSafePasscode: incomingPasscode };
+      });
+    } else if (incomingPasscode && !settingsRef.current.privateSafePasscode) {
+      setSettings((prev) => {
+        if (prev.privateSafePasscode) return prev;
+        return { ...prev, privateSafePasscode: incomingPasscode };
+      });
+    }
+  }, []);
+
   const encryptWorkspaceForLan = useCallback(
     async (state: DatabaseState): Promise<SharedLanWorkspace> => {
-      const json = JSON.stringify(state);
+      const effectivePasscode =
+        state.privateSafePasscode || settingsRef.current.privateSafePasscode || undefined;
+      const payloadState: DatabaseState = effectivePasscode
+        ? { ...state, privateSafePasscode: effectivePasscode }
+        : state;
+      const json = JSON.stringify(payloadState);
       if (lanE2eeKeyRef.current) {
         return encryptE2eeWorkspaceWithKey(
           json,
@@ -1664,7 +2140,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         lanE2eeKeyRef.current = { key, saltBase64 };
         return envelope;
       }
-      return state;
+      return payloadState;
     },
     []
   );
@@ -1717,6 +2193,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
               if (!cancelled && decrypted) {
                 skipNextLanPushRef.current = true;
                 lastLanVersionRef.current = data.version;
+                syncPrivateSafePasscodeFromLan(decrypted);
                 setDb(decrypted);
                 setLanLastSyncedAt(Date.now());
               }
@@ -1748,7 +2225,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         }
       }
     };
-  }, [decryptWorkspaceFromLan]);
+  }, [decryptWorkspaceFromLan, syncPrivateSafePasscodeFromLan]);
 
   // Periodic polling for bidirectional sync while LAN sharing is active
   useEffect(() => {
@@ -1774,6 +2251,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
               if (pulled.version > lastLanVersionRef.current) {
                 skipNextLanPushRef.current = true;
                 lastLanVersionRef.current = pulled.version;
+                syncPrivateSafePasscodeFromLan(decrypted);
                 setDb(decrypted);
                 setLanLastSyncedAt(Date.now());
               }
@@ -1806,7 +2284,53 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     lanStatus?.serverRunning,
     lanToken,
     decryptWorkspaceFromLan,
+    syncPrivateSafePasscodeFromLan,
   ]);
+
+  const pushWithConflictMerge = useCallback(
+    async (localState: DatabaseState, tokenToUse: string): Promise<number> => {
+      const expected = lastLanVersionRef.current > 0 ? lastLanVersionRef.current : undefined;
+      const payload = await encryptWorkspaceForLan(localState);
+      try {
+        const res = await pushLanWorkspace(payload, tokenToUse, expected);
+        lastLanVersionRef.current = Math.max(lastLanVersionRef.current, res.version);
+        return res.version;
+      } catch (err) {
+        if (err instanceof LanConflictError) {
+          let remoteVersion = err.version;
+          let remoteWorkspace = err.workspace;
+          if (!remoteWorkspace) {
+            const pulled = await pullLanWorkspace(tokenToUse);
+            remoteVersion = pulled.version;
+            remoteWorkspace = pulled.workspace;
+          }
+          if (remoteWorkspace) {
+            const remoteDb = await decryptWorkspaceFromLan(remoteWorkspace);
+            if (remoteDb) {
+              const merged = mergeDatabaseStates(remoteDb, dbRef.current);
+              syncPrivateSafePasscodeFromLan(merged);
+              skipNextLanPushRef.current = true;
+              lastLanVersionRef.current = remoteVersion;
+              setDb(merged);
+              const mergedPayload = await encryptWorkspaceForLan(merged);
+              const retryRes = await pushLanWorkspace(
+                mergedPayload,
+                tokenToUse,
+                remoteVersion > 0 ? remoteVersion : undefined
+              );
+              lastLanVersionRef.current = Math.max(
+                lastLanVersionRef.current,
+                retryRes.version
+              );
+              return retryRes.version;
+            }
+          }
+        }
+        throw err;
+      }
+    },
+    [decryptWorkspaceFromLan, encryptWorkspaceForLan, syncPrivateSafePasscodeFromLan]
+  );
 
   // Debounced push of local workspace edits to LAN server (E2EE before leaving browser)
   useEffect(() => {
@@ -1825,9 +2349,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
     const timer = window.setTimeout(async () => {
       try {
-        const payload = await encryptWorkspaceForLan(dbRef.current);
-        const res = await pushLanWorkspace(payload, lanToken);
-        lastLanVersionRef.current = Math.max(lastLanVersionRef.current, res.version);
+        await pushWithConflictMerge(dbRef.current, lanToken);
         setLanLastSyncedAt(Date.now());
       } catch {
         // Ignore transient sync error
@@ -1842,7 +2364,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     lanStatus?.serverRunning,
     lanToken,
     vaultMode,
-    encryptWorkspaceForLan,
+    pushWithConflictMerge,
   ]);
 
   const unlockLanClient = useCallback(
@@ -1854,6 +2376,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         const decrypted = await decryptWorkspaceFromLan(res.workspace);
         if (decrypted) {
           skipNextLanPushRef.current = true;
+          syncPrivateSafePasscodeFromLan(decrypted);
           setDb(decrypted);
         }
       }
@@ -1864,7 +2387,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       const status = await fetchLanMode(res.token).catch(() => null);
       if (status) setLanStatus(status);
     },
-    [decryptWorkspaceFromLan]
+    [decryptWorkspaceFromLan, syncPrivateSafePasscodeFromLan]
   );
 
   const lockLanClient = useCallback(async () => {
@@ -1875,6 +2398,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     lanE2eePassphraseRef.current = null;
     lanE2eeKeyRef.current = null;
     setLanClientUnlocked(false);
+    setIsPrivateSafeUnlocked(false);
     setDb(createEmptyDatabaseState());
   }, [lanToken]);
 
@@ -1883,13 +2407,31 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       const res = await loginLan(password);
       lanE2eePassphraseRef.current = password;
       lanE2eeKeyRef.current = null;
-      setLanToken(res.token);
-      lastLanVersionRef.current = res.version || 1;
       const status = await fetchLanMode(res.token);
+      let syncedVersion = res.version || status.workspaceVersion || 1;
+      if (status.serverRunning && !getCapacitorLanPlugin()) {
+        try {
+          const pulled = await pullLanWorkspace(res.token);
+          if (pulled.workspace) {
+            const decrypted = await decryptWorkspaceFromLan(pulled.workspace);
+            if (decrypted) {
+              skipNextLanPushRef.current = true;
+              syncedVersion = pulled.version || syncedVersion;
+              syncPrivateSafePasscodeFromLan(decrypted);
+              setDb(decrypted);
+              setLanLastSyncedAt(Date.now());
+            }
+          }
+        } catch {
+          // Keep local state if remote workspace cannot be decrypted with this passcode
+        }
+      }
+      lastLanVersionRef.current = syncedVersion;
+      setLanToken(res.token);
       setLanStatus(status);
       emitToast('Local network controls unlocked');
     },
-    [emitToast]
+    [decryptWorkspaceFromLan, emitToast, syncPrivateSafePasscodeFromLan]
   );
 
   const startHostLanServer = useCallback(
@@ -1964,32 +2506,67 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const syncLanNow = useCallback(async () => {
     const tokenToUse = lanToken || (getCapacitorLanPlugin() ? 'native-host' : '');
     if (!tokenToUse) return;
-    const encryptedWorkspace = await encryptWorkspaceForLan(dbRef.current);
-    const res = await pushLanWorkspace(encryptedWorkspace, tokenToUse);
-    lastLanVersionRef.current = Math.max(lastLanVersionRef.current, res.version);
+    await pushWithConflictMerge(dbRef.current, tokenToUse);
     setLanLastSyncedAt(Date.now());
     const status = await fetchLanMode(tokenToUse).catch(() => null);
     if (status) setLanStatus(status);
     emitToast('Encrypted notes synced on local network');
-  }, [lanToken, emitToast, encryptWorkspaceForLan]);
+  }, [lanToken, emitToast, pushWithConflictMerge]);
 
   const unlockVault = useCallback(
     async (password: string) => {
-      const { state, key, saltBase64 } = await loadEncryptedVault(password);
+      const {
+        state,
+        vaultSettings,
+        mindMapPrefs: unlockedPrefs,
+        key,
+        saltBase64,
+        needsMigrationReseal,
+      } = await loadEncryptedVault(password);
       const hydrated = hydrateDatabaseState(state);
+      if (
+        vaultSettings.privateSafePasscode &&
+        hydrated.privateSafePasscode !== vaultSettings.privateSafePasscode
+      ) {
+        hydrated.privateSafePasscode = vaultSettings.privateSafePasscode;
+      }
       vaultKeyRef.current = { key, saltBase64 };
       nextIdRef.current = Math.max(1, hydrated.nextId);
+      setSettings(vaultSettings);
+      setMindMapPrefs(unlockedPrefs);
+      setFilterState((prev) => ({
+        ...prev,
+        viewMode: vaultSettings.defaultNoteViewMode,
+      }));
       setDb(hydrated);
       setVaultEncrypted(true);
       setVaultMode('unlocked');
+      if (needsMigrationReseal) {
+        void saveEncryptedVaultWithKeyAsync(hydrated, key, saltBase64, {
+          vaultSettings,
+          mindMapPrefs: unlockedPrefs,
+        }).then(reportStorageWriteResult);
+      }
     },
-    []
+    [reportStorageWriteResult]
   );
 
   const setupVaultEncryption = useCallback(
     async (password: string) => {
-      const { key, saltBase64 } = await createEncryptedVault(dbRef.current, password);
+      const currentState: DatabaseState =
+        settingsRef.current.privateSafePasscode &&
+        dbRef.current.privateSafePasscode !== settingsRef.current.privateSafePasscode
+          ? {
+              ...dbRef.current,
+              privateSafePasscode: settingsRef.current.privateSafePasscode,
+            }
+          : dbRef.current;
+      const { key, saltBase64 } = await createEncryptedVault(currentState, password, {
+        vaultSettings: settingsRef.current,
+        mindMapPrefs: mindMapPrefsRef.current,
+      });
       vaultKeyRef.current = { key, saltBase64 };
+      setPlainOptOutState(false);
       setVaultEncrypted(true);
       setVaultMode('unlocked');
       emitToast('Local AES-256-GCM encryption enabled');
@@ -1999,15 +2576,20 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const changeVaultPassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
-      if (vaultEncryptedRef.current) {
+      const wasEncrypted = vaultEncryptedRef.current;
+      if (wasEncrypted) {
         await loadEncryptedVault(currentPassword);
       }
-      const { key, saltBase64 } = await createEncryptedVault(dbRef.current, newPassword);
+      const { key, saltBase64 } = await createEncryptedVault(dbRef.current, newPassword, {
+        vaultSettings: settingsRef.current,
+        mindMapPrefs: mindMapPrefsRef.current,
+      });
       vaultKeyRef.current = { key, saltBase64 };
+      setPlainOptOutState(false);
       setVaultEncrypted(true);
       setVaultMode('unlocked');
       emitToast(
-        vaultEncryptedRef.current
+        wasEncrypted
           ? 'Master password updated'
           : 'Local AES-256-GCM encryption enabled'
       );
@@ -2017,6 +2599,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const skipVaultSetup = useCallback(() => {
     setPlainOptOut(true);
+    setPlainOptOutState(true);
     setVaultEncrypted(false);
     setVaultMode('unlocked');
   }, []);
@@ -2027,6 +2610,12 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     vaultKeyRef.current = null;
     setIsPrivateSafeUnlocked(false);
     setDb(createEmptyDatabaseState());
+    setMindMapPrefs({ ...DEFAULT_MINDMAP_PREFS });
+    setSettings((prev) => ({
+      ...DEFAULT_SETTINGS,
+      themeMode: prev.themeMode,
+      accentColorHex: prev.accentColorHex,
+    }));
     setVaultMode('locked');
   }, [flushLocalPersistence]);
 
@@ -2069,6 +2658,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       })),
     getNoteById,
     saveNote,
+    changeNoteColor,
     togglePinNote,
     toggleFavoriteNote,
     moveNoteToTrash,
@@ -2092,14 +2682,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     deleteTag,
     deleteTags,
     updateSettings,
+    mindMapPrefs,
+    updateMindMapPrefs,
     setPrivateSafePasscode,
+    verifyPrivateSafePasscode,
     unlockPrivateSafe,
     lockPrivateSafe,
     getHistoryForNote,
     revertNoteToHistory,
     saveManualHistorySnapshot,
-    importFiles,
-    importLocalNotes,
     restoreFullBackupJson,
     seedSampleMindMapWorkspace,
     linkNotes,

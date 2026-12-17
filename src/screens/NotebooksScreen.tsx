@@ -34,6 +34,8 @@ export function NotebooksScreen({
     settings,
     selectSection,
     setNotebookFilter,
+    setTagFilter,
+    setTypeFilter,
     createNotebook,
     deleteNotebook,
     deleteNotebooksWithAction,
@@ -377,6 +379,8 @@ export function NotebooksScreen({
                       handleToggleSelect(nb.id);
                       return;
                     }
+                    setTagFilter(null);
+                    setTypeFilter(null);
                     setNotebookFilter(nb.id);
                     onNotebookClick();
                   }}
@@ -386,6 +390,8 @@ export function NotebooksScreen({
                       if (isSelectionMode) {
                         handleToggleSelect(nb.id);
                       } else {
+                        setTagFilter(null);
+                        setTypeFilter(null);
                         setNotebookFilter(nb.id);
                         onNotebookClick();
                       }

@@ -111,6 +111,11 @@ export interface NoteHistory {
   content: string;
   checklistJson: string;
   attachmentsJson: string;
+  sketchPath?: string | null;
+  smartCardMetaJson?: string | null;
+  tableDataJson?: string | null;
+  codeBlocksJson?: string | null;
+  blocksJson?: string | null;
   tagsCsv: string;
   colorHex: string;
   fontName: string | null;

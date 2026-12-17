@@ -37,12 +37,13 @@ export function SettingsScreen({ onOpenDrawer }: SettingsScreenProps) {
     settings,
     updateSettings,
     setPrivateSafePasscode,
+    verifyPrivateSafePasscode,
     vaultEncrypted,
     isLanClient,
     changeVaultPassword,
     lockVaultNow,
   } = useNotes();
-  const [showPasscodeDialog, setShowPasscodeDialog] = useState(false);
+  const [passcodeDialogStep, setPasscodeDialogStep] = useState<'verify' | 'set' | null>(null);
   const [showVaultPasswordModal, setShowVaultPasswordModal] = useState(false);
   const [currentVaultPass, setCurrentVaultPass] = useState('');
   const [newVaultPass, setNewVaultPass] = useState('');
@@ -448,7 +449,9 @@ export function SettingsScreen({ onOpenDrawer }: SettingsScreenProps) {
               </div>
               <button
                 type="button"
-                onClick={() => setShowPasscodeDialog(true)}
+                onClick={() =>
+                  setPasscodeDialogStep(settings.privateSafePasscode ? 'verify' : 'set')
+                }
                 className="rounded-xl border border-[#7C4DFF] bg-[#EDE7F6] dark:bg-[#282046] px-4 py-2 text-xs font-semibold text-[#311B92] dark:text-[#EDE7F6] hover:opacity-90"
               >
                 {settings.privateSafePasscode ? 'Change Passcode' : 'Set Passcode'}
@@ -492,15 +495,36 @@ export function SettingsScreen({ onOpenDrawer }: SettingsScreenProps) {
         </div>
       </main>
 
-      {showPasscodeDialog && (
+      {passcodeDialogStep && (
         <PrivateSafeAuthDialog
-          isSetPasscodeMode={true}
+          isSetPasscodeMode={passcodeDialogStep === 'set'}
+          title={
+            passcodeDialogStep === 'verify'
+              ? 'Verify Current Passcode'
+              : settings.privateSafePasscode
+              ? 'Set New PrivateSafe Passcode'
+              : undefined
+          }
+          subtitle={
+            passcodeDialogStep === 'verify'
+              ? 'Enter your current PrivateSafe PIN before setting a new passcode.'
+              : undefined
+          }
+          confirmLabel={passcodeDialogStep === 'verify' ? 'Verify' : undefined}
           onConfirm={(pin) => {
-            setPrivateSafePasscode(pin);
-            setShowPasscodeDialog(false);
+            if (passcodeDialogStep === 'verify') {
+              const ok = verifyPrivateSafePasscode(pin);
+              if (ok) {
+                setPasscodeDialogStep('set');
+              }
+              return ok;
+            }
+            const hadExisting = Boolean(settings.privateSafePasscode);
+            setPrivateSafePasscode(pin, { keepLockState: hadExisting });
+            setPasscodeDialogStep(null);
             return true;
           }}
-          onDismiss={() => setShowPasscodeDialog(false)}
+          onDismiss={() => setPasscodeDialogStep(null)}
         />
       )}
 

@@ -35,7 +35,15 @@ interface CapacitorLocalNetworkPlugin {
   stopServer: () => Promise<LanStatus>;
   updatePassword: (opts: { password: string }) => Promise<LanStatus>;
   revokeAllSessions: () => Promise<LanStatus>;
-  updateWorkspace: (opts: { workspaceJson: string }) => Promise<{ ok: boolean; version: number }>;
+  updateWorkspace: (opts: {
+    workspaceJson: string;
+    expectedVersion?: number;
+  }) => Promise<{
+    ok: boolean;
+    version: number;
+    conflict?: boolean;
+    workspaceJson?: string;
+  }>;
   saveExportFile?: (opts: {
     filename: string;
     mimeType: string;
@@ -76,6 +84,80 @@ export function getCapacitorLanPlugin(): CapacitorLocalNetworkPlugin | null {
     return w.Capacitor.Plugins.LocalNetwork;
   }
   return null;
+}
+
+export class LanConflictError extends Error {
+  version: number;
+  workspace?: SharedLanWorkspace;
+
+  constructor(message: string, version: number, workspace?: SharedLanWorkspace) {
+    super(message);
+    this.name = 'LanConflictError';
+    this.version = version;
+    this.workspace = workspace;
+  }
+}
+
+let inMemoryClientId: string | null = null;
+function getLanClientId(): string {
+  if (inMemoryClientId) return inMemoryClientId;
+  const storageKey = 'inkpad_lan_client_id_v1';
+  try {
+    const existing = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(storageKey) : null;
+    if (existing) {
+      inMemoryClientId = existing;
+      return existing;
+    }
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `client_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(storageKey, created);
+    }
+    inMemoryClientId = created;
+    return created;
+  } catch {
+    inMemoryClientId = `client_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    return inMemoryClientId;
+  }
+}
+
+export class LanConflictError extends Error {
+  version: number;
+  workspace?: SharedLanWorkspace;
+
+  constructor(message: string, version: number, workspace?: SharedLanWorkspace) {
+    super(message);
+    this.name = 'LanConflictError';
+    this.version = version;
+    this.workspace = workspace;
+  }
+}
+
+let inMemoryClientId: string | null = null;
+function getLanClientId(): string {
+  if (inMemoryClientId) return inMemoryClientId;
+  const storageKey = 'inkpad_lan_client_id_v1';
+  try {
+    const existing = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(storageKey) : null;
+    if (existing) {
+      inMemoryClientId = existing;
+      return existing;
+    }
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `client_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(storageKey, created);
+    }
+    inMemoryClientId = created;
+    return created;
+  } catch {
+    inMemoryClientId = `client_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    return inMemoryClientId;
+  }
 }
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
@@ -126,7 +208,7 @@ export async function loginLan(password: string): Promise<{
   const res = await fetch('/api/lan/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ password, clientId: getLanClientId() }),
   });
   return parseJsonOrThrow(res);
 }
@@ -217,6 +299,7 @@ export async function stopLanServer(token: string): Promise<LanStatus> {
     serverRunning: boolean;
     httpsEnabled?: boolean;
     certFingerprint?: string | null;
+    port?: number;
     urls: string[];
     activeClients: number;
   }>(res);
@@ -226,7 +309,7 @@ export async function stopLanServer(token: string): Promise<LanStatus> {
     httpsEnabled: data.httpsEnabled ?? true,
     certFingerprint: data.certFingerprint ?? null,
     e2ee: false,
-    port: 8765,
+    port: data.port ?? 8765,
     urls: data.urls,
     hasPassword: false,
     envLocked: false,
@@ -284,11 +367,33 @@ export async function pullLanWorkspace(
 
 export async function pushLanWorkspace(
   workspace: SharedLanWorkspace,
-  token: string
+  token: string,
+  expectedVersion?: number
 ): Promise<{ version: number }> {
   const cap = getCapacitorLanPlugin();
   if (cap) {
-    return cap.updateWorkspace({ workspaceJson: JSON.stringify(workspace) });
+    const res = await cap.updateWorkspace({
+      workspaceJson: JSON.stringify(workspace),
+      ...(typeof expectedVersion === 'number' && expectedVersion > 0
+        ? { expectedVersion }
+        : {}),
+    });
+    if (res && res.conflict) {
+      let remoteWs: SharedLanWorkspace | undefined;
+      if (res.workspaceJson) {
+        try {
+          remoteWs = JSON.parse(res.workspaceJson) as SharedLanWorkspace;
+        } catch {
+          remoteWs = undefined;
+        }
+      }
+      throw new LanConflictError('Workspace version conflict', res.version, remoteWs);
+    }
+    return { version: res.version };
+  }
+  const bodyObj: Record<string, unknown> = { workspace };
+  if (typeof expectedVersion === 'number' && expectedVersion > 0) {
+    bodyObj.expectedVersion = expectedVersion;
   }
   const res = await fetch('/api/lan/workspace', {
     method: 'PUT',
@@ -296,7 +401,19 @@ export async function pushLanWorkspace(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ workspace }),
+    body: JSON.stringify(bodyObj),
   });
+  if (res.status === 409) {
+    const conflictData = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      version?: number;
+      workspace?: SharedLanWorkspace;
+    };
+    throw new LanConflictError(
+      conflictData.error || 'Workspace version conflict',
+      typeof conflictData.version === 'number' ? conflictData.version : 0,
+      conflictData.workspace
+    );
+  }
   return parseJsonOrThrow<{ version: number }>(res);
 }

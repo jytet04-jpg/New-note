@@ -2,6 +2,7 @@ import React from 'react';
 import { Calendar, Clock, FileText, Folder, Info, Shield, Tag, Type, X } from 'lucide-react';
 import { Note } from '../types/models';
 import { NOTE_TYPE_LABELS } from '../constants/theme';
+import { getNoteWordAndCharCount } from '../utils/noteText';
 
 interface NoteInfoSheetProps {
   note: Note;
@@ -9,10 +10,7 @@ interface NoteInfoSheetProps {
 }
 
 export function NoteInfoSheet({ note, onDismiss }: NoteInfoSheetProps) {
-  const wordCount = note.content.trim()
-    ? note.content.trim().split(/\s+/).filter(Boolean).length
-    : 0;
-  const charCount = note.content.length;
+  const { words: wordCount, chars: charCount } = getNoteWordAndCharCount(note);
 
   const formatDate = (ts: number) =>
     new Date(ts).toLocaleString(undefined, {

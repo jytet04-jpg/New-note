@@ -14,6 +14,8 @@ export function TagsScreen({ onTagClick, onOpenDrawer }: TagsScreenProps) {
     rawNotes,
     settings,
     setTagFilter,
+    setNotebookFilter,
+    setTypeFilter,
     createTag,
     deleteTag,
     deleteTags,
@@ -295,6 +297,8 @@ export function TagsScreen({ onTagClick, onOpenDrawer }: TagsScreenProps) {
                         handleToggleSelect(tag.id);
                         return;
                       }
+                      setNotebookFilter(null);
+                      setTypeFilter(null);
                       setTagFilter(tag.name);
                       onTagClick();
                     }}
@@ -304,6 +308,8 @@ export function TagsScreen({ onTagClick, onOpenDrawer }: TagsScreenProps) {
                         if (isSelectionMode) {
                           handleToggleSelect(tag.id);
                         } else {
+                          setNotebookFilter(null);
+                          setTypeFilter(null);
                           setTagFilter(tag.name);
                           onTagClick();
                         }

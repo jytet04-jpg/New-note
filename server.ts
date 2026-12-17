@@ -20,6 +20,7 @@ interface SessionRecord {
   role: 'HOST' | 'CLIENT';
   ip: string;
   userAgent: string;
+  clientId?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -144,7 +145,24 @@ function clearRateLimit(ip: string): void {
   loginAttemptsByIp.delete(ip);
 }
 
-function createSession(role: 'HOST' | 'CLIENT', req: Request): string {
+function createSession(role: 'HOST' | 'CLIENT', req: Request, clientId?: string): string {
+  pruneExpiredSessions();
+  const ip = getClientIp(req);
+  const userAgent = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 120);
+  const normalizedClientId =
+    typeof clientId === 'string' && clientId.trim().length > 0
+      ? clientId.trim().slice(0, 64)
+      : undefined;
+
+  for (const [existingToken, existing] of activeSessions.entries()) {
+    if (existing.role !== role) continue;
+    const sameClientId = Boolean(normalizedClientId && existing.clientId === normalizedClientId);
+    const sameDeviceUa = !normalizedClientId && existing.ip === ip && existing.userAgent === userAgent;
+    if (sameClientId || sameDeviceUa) {
+      activeSessions.delete(existingToken);
+    }
+  }
+
   const rawToken = crypto.randomBytes(32).toString('hex');
   const sig = crypto
     .createHmac('sha256', SESSION_SIGNING_SECRET)
@@ -156,8 +174,9 @@ function createSession(role: 'HOST' | 'CLIENT', req: Request): string {
   activeSessions.set(token, {
     token,
     role,
-    ip: getClientIp(req),
-    userAgent: String(req.headers['user-agent'] || 'Unknown Device').slice(0, 120),
+    ip,
+    userAgent,
+    ...(normalizedClientId ? { clientId: normalizedClientId } : {}),
     createdAt: now,
     expiresAt: now + TOKEN_TTL_MS,
   });
@@ -453,7 +472,8 @@ async function startDedicatedLanServer(
     }
 
     clearRateLimit(ip);
-    const token = createSession('CLIENT', req);
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+    const token = createSession('CLIENT', req, clientId);
     res.json({
       token,
       role: 'CLIENT',
@@ -481,6 +501,15 @@ async function startDedicatedLanServer(
   });
 
   lanApp.put('/api/lan/workspace', requireLanAuth, (req, res) => {
+    const expectedVersion = req.body?.expectedVersion;
+    if (typeof expectedVersion === 'number' && expectedVersion !== workspaceVersion) {
+      res.status(409).json({
+        error: 'Workspace version conflict',
+        version: workspaceVersion,
+        workspace: sharedWorkspace,
+      });
+      return;
+    }
     const parsed = validateWorkspacePayload(req.body?.workspace ?? req.body);
     if (!parsed) {
       res.status(400).json({ error: 'Invalid workspace payload' });
@@ -583,7 +612,8 @@ async function bootstrap(): Promise<void> {
     }
 
     clearRateLimit(ip);
-    const token = createSession('HOST', req);
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+    const token = createSession('HOST', req, clientId);
     res.json({
       token,
       role: 'HOST',
@@ -613,6 +643,12 @@ async function bootstrap(): Promise<void> {
     }
 
     const rawPassword = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+
+    const prevClaimedPasswordRecord = claimedPasswordRecord;
+    const prevSharedWorkspace = sharedWorkspace;
+    const prevWorkspaceVersion = workspaceVersion;
+    const prevSessionsSnapshot = new Map(activeSessions);
 
     // If a password or env passcode already exists, require valid HOST Bearer auth (or matching password)
     let issuedToken: string | null = null;
@@ -622,7 +658,7 @@ async function bootstrap(): Promise<void> {
           res.status(401).json({ error: 'Valid password or host session required' });
           return;
         }
-        issuedToken = createSession('HOST', req);
+        issuedToken = createSession('HOST', req, clientId);
       } else if (rawPassword.length >= 4 && !envPasswordRecord) {
         claimedPasswordRecord = hashPassword(rawPassword);
         // Revoke old client tokens when password rotates
@@ -638,7 +674,7 @@ async function bootstrap(): Promise<void> {
         return;
       }
       claimedPasswordRecord = hashPassword(rawPassword);
-      issuedToken = createSession('HOST', req);
+      issuedToken = createSession('HOST', req, clientId);
     }
 
     const parsedWorkspace = validateWorkspacePayload(req.body?.workspace);
@@ -663,6 +699,16 @@ async function bootstrap(): Promise<void> {
         workspaceVersion,
       });
     } catch (err) {
+      claimedPasswordRecord = prevClaimedPasswordRecord;
+      sharedWorkspace = prevSharedWorkspace;
+      workspaceVersion = prevWorkspaceVersion;
+      if (issuedToken) {
+        activeSessions.delete(issuedToken);
+      }
+      activeSessions.clear();
+      for (const [k, v] of prevSessionsSnapshot.entries()) {
+        activeSessions.set(k, v);
+      }
       const msg = err instanceof Error ? err.message : 'Failed to start LAN server';
       res.status(500).json({ error: msg });
     }
@@ -681,6 +727,7 @@ async function bootstrap(): Promise<void> {
       serverRunning: false,
       httpsEnabled: true,
       certFingerprint: null,
+      port: lanPort,
       urls: [],
       activeClients: 0,
     });
@@ -721,6 +768,15 @@ async function bootstrap(): Promise<void> {
   });
 
   primaryApp.put('/api/lan/workspace', requireLanAuth, (req, res) => {
+    const expectedVersion = req.body?.expectedVersion;
+    if (typeof expectedVersion === 'number' && expectedVersion !== workspaceVersion) {
+      res.status(409).json({
+        error: 'Workspace version conflict',
+        version: workspaceVersion,
+        workspace: sharedWorkspace,
+      });
+      return;
+    }
     const parsed = validateWorkspacePayload(req.body?.workspace ?? req.body);
     if (!parsed) {
       res.status(400).json({ error: 'Invalid workspace payload' });

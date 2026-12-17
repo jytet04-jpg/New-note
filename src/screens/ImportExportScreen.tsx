@@ -131,8 +131,9 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
         return;
       }
       restoreFullBackupJson(text);
-    } catch {
-      emitToast('Invalid JSON backup file');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.trim() : '';
+      emitToast(msg || 'Invalid JSON backup file');
     } finally {
       e.target.value = '';
     }

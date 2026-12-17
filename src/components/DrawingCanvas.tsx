@@ -31,7 +31,9 @@ export function DrawingCanvas({
   onCancel,
 }: DrawingCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const logicalSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
 
   const [paths, setPaths] = useState<StrokePath[]>([]);
   const [undonePaths, setUndonePaths] = useState<StrokePath[]>([]);
@@ -41,6 +43,16 @@ export function DrawingCanvas({
   const [isEraser, setIsEraser] = useState(false);
   const [paperStyle, setPaperStyle] = useState<PaperStyle>('BLANK');
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
+
+  const pathsRef = useRef<StrokePath[]>(paths);
+  pathsRef.current = paths;
+  const activePathRef = useRef<StrokePath | null>(activePath);
+  activePathRef.current = activePath;
+
+  const pathsRef = useRef<StrokePath[]>(paths);
+  pathsRef.current = paths;
+  const activePathRef = useRef<StrokePath | null>(activePath);
+  activePathRef.current = activePath;
 
   useEffect(() => {
     if (!initialImageDataUrl) {
@@ -57,17 +69,17 @@ export function DrawingCanvas({
       ctx: CanvasRenderingContext2D,
       width: number,
       height: number,
+      dpr: number,
       allPaths: StrokePath[],
       current: StrokePath | null
     ) => {
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, width, height);
 
-      if (bgImage) {
-        ctx.drawImage(bgImage, 0, 0, width, height);
-      }
-
-      // Paper background
+      // 1. Paper background layer (underneath ink & loaded sketch)
       ctx.save();
       if (paperStyle === 'RULED') {
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
@@ -105,30 +117,83 @@ export function DrawingCanvas({
       }
       ctx.restore();
 
-      const renderList = current ? [...allPaths, current] : allPaths;
-      for (const stroke of renderList) {
-        if (stroke.points.length < 1) continue;
+      // 2. Render background image + strokes on an offscreen ink layer so Eraser
+      // uses destination-out without painting white stripes over paper lines
+      if (!inkCanvasRef.current) {
+        inkCanvasRef.current = document.createElement('canvas');
+      }
+      const inkCanvas = inkCanvasRef.current;
+      const targetPixelW = Math.max(1, Math.floor(width * dpr));
+      const targetPixelH = Math.max(1, Math.floor(height * dpr));
+      if (inkCanvas.width !== targetPixelW || inkCanvas.height !== targetPixelH) {
+        inkCanvas.width = targetPixelW;
+        inkCanvas.height = targetPixelH;
+      }
+
+      const inkCtx = inkCanvas.getContext('2d');
+      if (inkCtx) {
+        inkCtx.save();
+        inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+        inkCtx.clearRect(0, 0, targetPixelW, targetPixelH);
+        inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        inkCtx.globalCompositeOperation = 'source-over';
+
+        if (bgImage && bgImage.naturalWidth > 0 && bgImage.naturalHeight > 0) {
+          const scale = Math.min(width / bgImage.naturalWidth, height / bgImage.naturalHeight);
+          const drawW = bgImage.naturalWidth * scale;
+          const drawH = bgImage.naturalHeight * scale;
+          const drawX = (width - drawW) / 2;
+          const drawY = (height - drawH) / 2;
+          inkCtx.drawImage(bgImage, drawX, drawY, drawW, drawH);
+        }
+
+        const renderList = current ? [...allPaths, current] : allPaths;
+        for (const stroke of renderList) {
+          if (stroke.points.length < 1) continue;
+          inkCtx.save();
+          inkCtx.lineCap = 'round';
+          inkCtx.lineJoin = 'round';
+          if (stroke.isEraser) {
+            inkCtx.globalCompositeOperation = 'destination-out';
+            inkCtx.strokeStyle = 'rgba(0,0,0,1)';
+            inkCtx.lineWidth = stroke.width * 2.5;
+          } else {
+            inkCtx.globalCompositeOperation = 'source-over';
+            inkCtx.strokeStyle = stroke.color;
+            inkCtx.lineWidth = stroke.width;
+          }
+          inkCtx.beginPath();
+          inkCtx.moveTo(stroke.points[0].x, stroke.points[0].y);
+          for (let i = 1; i < stroke.points.length; i++) {
+            inkCtx.lineTo(stroke.points[i].x, stroke.points[i].y);
+          }
+          if (stroke.points.length === 1) {
+            inkCtx.lineTo(stroke.points[0].x + 0.01, stroke.points[0].y + 0.01);
+          }
+          inkCtx.stroke();
+          inkCtx.restore();
+        }
+        inkCtx.restore();
+
+        // 3. Composite ink layer onto paper background
+        // Use 'multiply' when a ruled/grid/dotted paper style is active so white
+        // pixels from a loaded PNG sketch don't cover paper lines
         ctx.save();
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.strokeStyle = stroke.isEraser ? '#FFFFFF' : stroke.color;
-        ctx.lineWidth = stroke.isEraser ? stroke.width * 2.5 : stroke.width;
-        ctx.beginPath();
-        ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
-        for (let i = 1; i < stroke.points.length; i++) {
-          ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
-        }
-        if (stroke.points.length === 1) {
-          ctx.lineTo(stroke.points[0].x + 0.01, stroke.points[0].y + 0.01);
-        }
-        ctx.stroke();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = paperStyle === 'BLANK' ? 'source-over' : 'multiply';
+        ctx.drawImage(inkCanvas, 0, 0);
         ctx.restore();
       }
+
+      ctx.restore();
     },
     [bgImage, paperStyle]
   );
 
-  // Sync canvas dimensions & repaint
+  const drawSceneRef = useRef(drawScene);
+  drawSceneRef.current = drawScene;
+
+  // Sync canvas dimensions once on mount/container resize (high-DPI aware)
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -136,14 +201,45 @@ export function DrawingCanvas({
 
     const updateSize = () => {
       const rect = container.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
-      if (canvas.width !== Math.floor(rect.width) || canvas.height !== Math.floor(rect.height)) {
-        canvas.width = Math.floor(rect.width);
-        canvas.height = Math.floor(rect.height);
+      const cssWidth = Math.floor(rect.width);
+      const cssHeight = Math.floor(rect.height);
+      if (cssWidth <= 0 || cssHeight <= 0) return;
+
+      const prevSize = logicalSizeRef.current;
+      if (
+        prevSize.width > 0 &&
+        prevSize.height > 0 &&
+        (prevSize.width !== cssWidth || prevSize.height !== cssHeight)
+      ) {
+        const sx = cssWidth / prevSize.width;
+        const sy = cssHeight / prevSize.height;
+        const rescale = (list: StrokePath[]) =>
+          list.map((s) => ({
+            ...s,
+            points: s.points.map((pt) => ({ x: pt.x * sx, y: pt.y * sy })),
+          }));
+        setPaths((prev) => (prev.length > 0 ? rescale(prev) : prev));
+        setUndonePaths((prev) => (prev.length > 0 ? rescale(prev) : prev));
+      }
+      logicalSizeRef.current = { width: cssWidth, height: cssHeight };
+
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const pixelW = Math.floor(cssWidth * dpr);
+      const pixelH = Math.floor(cssHeight * dpr);
+      if (canvas.width !== pixelW || canvas.height !== pixelH) {
+        canvas.width = pixelW;
+        canvas.height = pixelH;
       }
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        drawScene(ctx, canvas.width, canvas.height, paths, activePath);
+        drawSceneRef.current(
+          ctx,
+          cssWidth,
+          cssHeight,
+          dpr,
+          pathsRef.current,
+          activePathRef.current
+        );
       }
     };
 
@@ -151,6 +247,18 @@ export function DrawingCanvas({
     const observer = new ResizeObserver(updateSize);
     observer.observe(container);
     return () => observer.disconnect();
+  }, []);
+
+  // Repaint strokes & background style without recreating ResizeObserver
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const { width, height } = logicalSizeRef.current;
+    if (!canvas || width <= 0 || height <= 0) return;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      drawScene(ctx, width, height, dpr, paths, activePath);
+    }
   }, [paths, activePath, drawScene]);
 
   const getPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -212,7 +320,14 @@ export function DrawingCanvas({
   const handleSave = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    onSaveDrawing(canvas.toDataURL('image/png'));
+    const { width, height } = logicalSizeRef.current;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const ctx = canvas.getContext('2d');
+    if (ctx && width > 0 && height > 0) {
+      drawScene(ctx, width, height, dpr, paths, activePath);
+    }
+    const exportCanvas = inkCanvasRef.current || canvas;
+    onSaveDrawing(exportCanvas.toDataURL('image/png'));
   };
 
   return (

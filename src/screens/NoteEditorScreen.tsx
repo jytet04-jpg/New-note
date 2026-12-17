@@ -629,6 +629,7 @@ export function NoteEditorScreen({
     isDarkTheme,
     allNotebooks,
     isPrivateSafeUnlocked,
+    isLanClient,
     getNoteById,
     saveNote,
     unlockPrivateSafe,
@@ -643,6 +644,13 @@ export function NoteEditorScreen({
   );
 
   const [currentNoteId, setCurrentNoteId] = useState<number>(noteId);
+  const currentNoteIdRef = useRef<number>(noteId);
+
+  const effectiveNoteId = currentNoteId > 0 ? currentNoteId : noteId;
+  const activeSavedNote = useMemo(
+    () => (effectiveNoteId > 0 ? getNoteById(effectiveNoteId) : undefined),
+    [effectiveNoteId, getNoteById]
+  );
   const [draft, setDraft] = useState<EditorSnapshot>(() =>
     createEmptySnapshot(settings.editorFontFamily, settings.editorFontSizeSp)
   );
@@ -665,6 +673,8 @@ export function NoteEditorScreen({
   );
 
   const draftRef = useRef<EditorSnapshot>(draft);
+  const lastSavedSnapshotRef = useRef<EditorSnapshot>(cloneSnapshot(draft));
+  const autoSaveTimerRef = useRef<number | null>(null);
   const historyRef = useRef<{
     past: EditorSnapshot[];
     present: EditorSnapshot;
@@ -677,6 +687,12 @@ export function NoteEditorScreen({
   const pendingBurstBaseRef = useRef<EditorSnapshot | null>(null);
   const textCommitTimerRef = useRef<number | null>(null);
   const hydratedKeyRef = useRef<string | null>(null);
+  const lastKnownRemoteTsRef = useRef<number>(0);
+  const pendingLocalSaveRef = useRef<boolean>(false);
+  const prevUnlockedRef = useRef<boolean>(isPrivateSafeUnlocked);
+  const lastKnownRemoteTsRef = useRef<number>(0);
+  const pendingLocalSaveRef = useRef<boolean>(false);
+  const prevUnlockedRef = useRef<boolean>(isPrivateSafeUnlocked);
 
   const syncHistoryCounts = useCallback(() => {
     setHistoryCounts({
@@ -799,6 +815,7 @@ export function NoteEditorScreen({
 
     if (noteId > 0 && existingNote) {
       hydratedKeyRef.current = hydrationKey;
+      currentNoteIdRef.current = existingNote.id;
       setCurrentNoteId(existingNote.id);
 
       const linkedNb =
@@ -836,6 +853,12 @@ export function NoteEditorScreen({
         future: [],
       };
       draftRef.current = initialSnapshot;
+      lastSavedSnapshotRef.current = cloneSnapshot(initialSnapshot);
+      lastKnownRemoteTsRef.current = existingNote.updatedTimestamp || 0;
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
       setDraft(initialSnapshot);
       setHistoryCounts({ past: 0, future: 0 });
 
@@ -844,6 +867,8 @@ export function NoteEditorScreen({
       }
     } else if (noteId === 0) {
       hydratedKeyRef.current = hydrationKey;
+      currentNoteIdRef.current = 0;
+      lastKnownRemoteTsRef.current = 0;
       setCurrentNoteId(0);
 
       const randomPalette = ['#EDE7F6', '#E3F2FD', '#E8F5E9', '#FFF3E0', '#FCE4EC'];
@@ -880,6 +905,11 @@ export function NoteEditorScreen({
         future: [],
       };
       draftRef.current = initialSnapshot;
+      lastSavedSnapshotRef.current = cloneSnapshot(initialSnapshot);
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
       setDraft(initialSnapshot);
       setHistoryCounts({ past: 0, future: 0 });
     }
@@ -934,7 +964,7 @@ export function NoteEditorScreen({
   const canUndo = historyCounts.past > 0;
   const canRedo = historyCounts.future > 0;
 
-  const buildNotePayload = (): Partial<Note> & { id?: number } => {
+  const buildNotePayload = useCallback((): Partial<Note> & { id?: number } => {
     const cur = draftRef.current;
 
     const cleanBlocks = cur.blocks.filter(
@@ -975,11 +1005,35 @@ export function NoteEditorScreen({
       }
     }
 
+    let inferredType: NoteType = 'TEXT';
+    if (textParts.length > 0) {
+      inferredType = 'TEXT';
+    } else if (checklistItems.length > 0) {
+      inferredType = 'CHECKLIST';
+    } else if (codeBlocks.length > 0) {
+      inferredType = 'CODE';
+    } else if (tables.length > 0) {
+      inferredType = 'TABLE';
+    } else if (sketches.length > 0) {
+      inferredType = 'SKETCH';
+    } else if (links.length > 0) {
+      inferredType = 'LINK_BOOKMARK';
+    } else if (attachments.length > 0) {
+      const mime = (attachments[0].mimeType || '').toLowerCase();
+      if (mime.startsWith('image/')) {
+        inferredType = 'PHOTO';
+      } else if (mime.startsWith('audio/')) {
+        inferredType = 'AUDIO';
+      } else {
+        inferredType = 'FILE';
+      }
+    }
+
     return {
-      id: currentNoteId,
+      id: currentNoteIdRef.current,
       title: cur.title,
       content: textParts.join('\n\n'),
-      type: 'TEXT',
+      type: inferredType,
       notebookId: cur.notebookId,
       notebookName: cur.notebookName,
       tagsCsv: cur.tagsCsv,
@@ -997,36 +1051,313 @@ export function NoteEditorScreen({
       fontName: cur.noteFont,
       fontSizeSp: cur.noteFontSize,
     };
-  };
+  }, []);
 
-  const handleSave = (showToast = true): number => {
-    flushPendingBurst();
-    syncHistoryCounts();
-    const cur = draftRef.current;
-    const payload = buildNotePayload();
-    const hasContent =
-      Boolean(cur.title.trim()) ||
-      cur.blocks.some((b) => b.kind !== 'TEXT' || b.text.trim().length > 0);
-    if (!hasContent && currentNoteId === 0) {
-      return 0;
-    }
-    const savedId = saveNote(payload);
-    if (savedId > 0 && currentNoteId === 0) {
-      setCurrentNoteId(savedId);
-    }
-    if (showToast) {
-      emitToast(currentNoteId === 0 ? 'Note created' : 'Note saved');
-    }
-    return savedId;
-  };
+  const performSave = useCallback(
+    (showToast: boolean, isAutoSave = false): number => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      if (!isAutoSave) {
+        flushPendingBurst();
+        syncHistoryCounts();
+      }
+      const cur = draftRef.current;
+      const targetId = currentNoteIdRef.current;
+      const hasContent =
+        Boolean(cur.title.trim()) ||
+        cur.blocks.some((b) => b.kind !== 'TEXT' || b.text.trim().length > 0);
+      if (!hasContent && targetId === 0) {
+        return 0;
+      }
+      if (isAutoSave && areSnapshotsEqual(cur, lastSavedSnapshotRef.current)) {
+        return targetId;
+      }
+      const payload = buildNotePayload();
+      pendingLocalSaveRef.current = true;
+      const savedId = saveNote(payload, { skipHistory: isAutoSave });
+      if (savedId <= 0) {
+        pendingLocalSaveRef.current = false;
+      }
+      if (savedId > 0 && targetId === 0) {
+        currentNoteIdRef.current = savedId;
+        setCurrentNoteId(savedId);
+      }
+      lastSavedSnapshotRef.current = cloneSnapshot(cur);
+      if (showToast) {
+        emitToast(targetId === 0 ? 'Note created' : 'Note saved');
+      }
+      return savedId;
+    },
+    [buildNotePayload, emitToast, flushPendingBurst, saveNote, syncHistoryCounts]
+  );
+
+  const handleSave = (showToast = true): number => performSave(showToast, false);
+
+  const buildLatestFullNote = useCallback(
+    (savedId: number): Note => {
+      const base = getNoteById(savedId) || activeSavedNote;
+      const payload = buildNotePayload();
+      const now = Date.now();
+      return {
+        id: savedId,
+        title: payload.title ?? '',
+        content: payload.content ?? '',
+        type: (payload.type as NoteType) ?? base?.type ?? 'TEXT',
+        notebookId: payload.notebookId ?? null,
+        notebookName: payload.notebookName ?? 'Uncategorized',
+        tagsCsv: payload.tagsCsv ?? '',
+        colorHex: payload.colorHex ?? '#FFFFFF',
+        isPinned: Boolean(payload.isPinned),
+        isFavorite: Boolean(payload.isFavorite),
+        isArchived: base?.isArchived ?? false,
+        isPrivate: Boolean(payload.isPrivate),
+        isInTrash: base?.isInTrash ?? false,
+        trashedTimestamp: base?.trashedTimestamp ?? 0,
+        createdTimestamp: base?.createdTimestamp ?? now,
+        updatedTimestamp: now,
+        checklistJson: payload.checklistJson ?? '[]',
+        attachmentsJson: payload.attachmentsJson ?? '[]',
+        sketchPath: payload.sketchPath ?? null,
+        smartCardMetaJson: payload.smartCardMetaJson ?? null,
+        tableDataJson: payload.tableDataJson ?? null,
+        codeBlocksJson: payload.codeBlocksJson ?? null,
+        blocksJson: payload.blocksJson ?? null,
+        fontName: payload.fontName ?? settings.editorFontFamily,
+        fontSizeSp: payload.fontSizeSp ?? settings.editorFontSizeSp,
+        linkedNoteIds: base?.linkedNoteIds,
+      };
+    },
+    [
+      activeSavedNote,
+      buildNotePayload,
+      getNoteById,
+      settings.editorFontFamily,
+      settings.editorFontSizeSp,
+    ]
+  );
 
   const handleBack = () => {
-    handleSave(false);
+    performSave(false, false);
     onBack();
   };
 
   const handleBackRef = useRef(handleBack);
   handleBackRef.current = handleBack;
+
+  const showAuthGateRef = useRef(showAuthGate);
+  showAuthGateRef.current = showAuthGate;
+  const performSaveRef = useRef(performSave);
+  performSaveRef.current = performSave;
+
+  // Real debounced auto-save powered by settings.autoSaveSeconds
+  useEffect(() => {
+    if (showAuthGate || !hydratedKeyRef.current) return;
+    const cur = draftRef.current;
+    if (areSnapshotsEqual(cur, lastSavedSnapshotRef.current)) return;
+    const hasContent =
+      Boolean(cur.title.trim()) ||
+      cur.blocks.some((b) => b.kind !== 'TEXT' || b.text.trim().length > 0);
+    if (!hasContent && currentNoteIdRef.current === 0) return;
+
+    const delayMs = Math.max(1, settings.autoSaveSeconds || 2) * 1000;
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      if (!showAuthGateRef.current) {
+        performSaveRef.current(false, true);
+      }
+    }, delayMs);
+
+    return () => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [draft, settings.autoSaveSeconds, showAuthGate]);
+
+  // Flush dirty edits if the browser tab is hidden, closed, or editor unmounts
+  useEffect(() => {
+    const flushDirtyDraft = () => {
+      if (showAuthGateRef.current || !hydratedKeyRef.current) return;
+      if (!areSnapshotsEqual(draftRef.current, lastSavedSnapshotRef.current)) {
+        performSaveRef.current(false, true);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushDirtyDraft();
+      }
+    };
+    window.addEventListener('pagehide', flushDirtyDraft);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushDirtyDraft);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flushDirtyDraft();
+    };
+  }, []);
+
+  // Re-lock editor immediately when PrivateSafe auto-locks or manual lock triggers
+  useEffect(() => {
+    const wasUnlocked = prevUnlockedRef.current;
+    prevUnlockedRef.current = isPrivateSafeUnlocked;
+
+    if (!isPrivateSafeUnlocked) {
+      const isPrivateNote =
+        Boolean(activeSavedNote?.isPrivate) ||
+        Boolean(existingNote?.isPrivate) ||
+        (wasUnlocked && draftRef.current.isPrivate);
+      if (isPrivateNote) {
+        if (wasUnlocked) {
+          performSaveRef.current(false, true);
+        }
+        setShowSketchCanvas(false);
+        setEditingSketchBlockId(null);
+        setShowColorMenu(false);
+        setShowAuthGate(true);
+      }
+    } else {
+      setShowAuthGate(false);
+    }
+  }, [isPrivateSafeUnlocked, activeSavedNote?.isPrivate, existingNote?.isPrivate]);
+
+  // Refresh clean editor or warn dirty editor when a background LAN update modifies this note
+  useEffect(() => {
+    if (!activeSavedNote || !hydratedKeyRef.current) return;
+    const remoteTs = activeSavedNote.updatedTimestamp || 0;
+    if (pendingLocalSaveRef.current) {
+      pendingLocalSaveRef.current = false;
+      lastKnownRemoteTsRef.current = remoteTs;
+      return;
+    }
+    if (lastKnownRemoteTsRef.current > 0 && remoteTs > lastKnownRemoteTsRef.current) {
+      lastKnownRemoteTsRef.current = remoteTs;
+      const isClean = areSnapshotsEqual(draftRef.current, lastSavedSnapshotRef.current);
+      if (isClean) {
+        const linkedNb =
+          activeSavedNote.notebookId !== null
+            ? allNotebooks.find((item) => item.id === activeSavedNote.notebookId)
+            : undefined;
+        const refreshedBlocks = hydrateBlocksFromNote(activeSavedNote);
+        const refreshedSnapshot: EditorSnapshot = {
+          title: activeSavedNote.title,
+          notebookId: linkedNb ? linkedNb.id : activeSavedNote.notebookId,
+          notebookName: linkedNb ? linkedNb.name : activeSavedNote.notebookName || 'Uncategorized',
+          tagsCsv: activeSavedNote.tagsCsv || '',
+          colorHex: linkedNb ? linkedNb.colorHex : activeSavedNote.colorHex || '#FFFFFF',
+          isPinned: activeSavedNote.isPinned,
+          isFavorite: activeSavedNote.isFavorite,
+          isPrivate: activeSavedNote.isPrivate,
+          noteFont: activeSavedNote.fontName || settings.editorFontFamily,
+          noteFontSize: activeSavedNote.fontSizeSp || settings.editorFontSizeSp,
+          blocks: refreshedBlocks,
+        };
+        pendingBurstBaseRef.current = null;
+        historyRef.current = {
+          past: [],
+          present: cloneSnapshot(refreshedSnapshot),
+          future: [],
+        };
+        draftRef.current = refreshedSnapshot;
+        lastSavedSnapshotRef.current = cloneSnapshot(refreshedSnapshot);
+        setDraft(refreshedSnapshot);
+        setHistoryCounts({ past: 0, future: 0 });
+        emitToast('Note updated from LAN sync');
+      } else {
+        emitToast('This note was updated on another device');
+      }
+    } else if (lastKnownRemoteTsRef.current === 0 && remoteTs > 0) {
+      lastKnownRemoteTsRef.current = remoteTs;
+    }
+  }, [
+    activeSavedNote,
+    allNotebooks,
+    settings.editorFontFamily,
+    settings.editorFontSizeSp,
+    emitToast,
+  ]);
+
+  // Re-lock editor immediately when PrivateSafe auto-locks or manual lock triggers
+  useEffect(() => {
+    const wasUnlocked = prevUnlockedRef.current;
+    prevUnlockedRef.current = isPrivateSafeUnlocked;
+
+    if (!isPrivateSafeUnlocked) {
+      const isPrivateNote =
+        Boolean(activeSavedNote?.isPrivate) ||
+        Boolean(existingNote?.isPrivate) ||
+        (wasUnlocked && draftRef.current.isPrivate);
+      if (isPrivateNote) {
+        if (wasUnlocked) {
+          performSaveRef.current(false, true);
+        }
+        setShowSketchCanvas(false);
+        setEditingSketchBlockId(null);
+        setShowColorMenu(false);
+        setShowAuthGate(true);
+      }
+    } else {
+      setShowAuthGate(false);
+    }
+  }, [isPrivateSafeUnlocked, activeSavedNote?.isPrivate, existingNote?.isPrivate]);
+
+  // Refresh clean editor or warn dirty editor when a background LAN update modifies this note
+  useEffect(() => {
+    if (!activeSavedNote || !hydratedKeyRef.current) return;
+    const remoteTs = activeSavedNote.updatedTimestamp || 0;
+    if (pendingLocalSaveRef.current) {
+      pendingLocalSaveRef.current = false;
+      lastKnownRemoteTsRef.current = remoteTs;
+      return;
+    }
+    if (lastKnownRemoteTsRef.current > 0 && remoteTs > lastKnownRemoteTsRef.current) {
+      lastKnownRemoteTsRef.current = remoteTs;
+      const isClean = areSnapshotsEqual(draftRef.current, lastSavedSnapshotRef.current);
+      if (isClean) {
+        const linkedNb =
+          activeSavedNote.notebookId !== null
+            ? allNotebooks.find((item) => item.id === activeSavedNote.notebookId)
+            : undefined;
+        const refreshedBlocks = hydrateBlocksFromNote(activeSavedNote);
+        const refreshedSnapshot: EditorSnapshot = {
+          title: activeSavedNote.title,
+          notebookId: linkedNb ? linkedNb.id : activeSavedNote.notebookId,
+          notebookName: linkedNb ? linkedNb.name : activeSavedNote.notebookName || 'Uncategorized',
+          tagsCsv: activeSavedNote.tagsCsv || '',
+          colorHex: linkedNb ? linkedNb.colorHex : activeSavedNote.colorHex || '#FFFFFF',
+          isPinned: activeSavedNote.isPinned,
+          isFavorite: activeSavedNote.isFavorite,
+          isPrivate: activeSavedNote.isPrivate,
+          noteFont: activeSavedNote.fontName || settings.editorFontFamily,
+          noteFontSize: activeSavedNote.fontSizeSp || settings.editorFontSizeSp,
+          blocks: refreshedBlocks,
+        };
+        pendingBurstBaseRef.current = null;
+        historyRef.current = {
+          past: [],
+          present: cloneSnapshot(refreshedSnapshot),
+          future: [],
+        };
+        draftRef.current = refreshedSnapshot;
+        lastSavedSnapshotRef.current = cloneSnapshot(refreshedSnapshot);
+        setDraft(refreshedSnapshot);
+        setHistoryCounts({ past: 0, future: 0 });
+        emitToast('Note updated from LAN sync');
+      } else {
+        emitToast('This note was updated on another device');
+      }
+    } else if (lastKnownRemoteTsRef.current === 0 && remoteTs > 0) {
+      lastKnownRemoteTsRef.current = remoteTs;
+    }
+  }, [
+    activeSavedNote,
+    allNotebooks,
+    settings.editorFontFamily,
+    settings.editorFontSizeSp,
+    emitToast,
+  ]);
 
   useEffect(() => {
     return registerBackHandler(() => {
@@ -1431,6 +1762,73 @@ export function NoteEditorScreen({
   const effectiveColorHex = selectedNotebook ? selectedNotebook.colorHex : colorHex;
   const surfaceColor = resolveNoteCardSurface(effectiveColorHex, isDarkTheme);
 
+  const isLockedPrivateView =
+    showAuthGate || (Boolean(activeSavedNote?.isPrivate || existingNote?.isPrivate) && !isPrivateSafeUnlocked);
+
+  if (isLockedPrivateView) {
+    const isUnsetOnLanClient = !settings.privateSafePasscode && isLanClient;
+    return (
+      <div className="flex h-full flex-col bg-[#F8F6FC] dark:bg-[#0F0C1B] text-[#1C1833] dark:text-[#F0EBF9]">
+        <header className="flex items-center gap-2 border-b border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] px-3 sm:px-4 py-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
+            aria-label="Back"
+          >
+            <ArrowLeft className="h-5 w-5" />
+          </button>
+          <span className="font-display text-sm font-semibold">PrivateSafe Note</span>
+        </header>
+
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <Lock className="h-12 w-12 text-[#7C4DFF]/50 mb-3" />
+          <h2 className="font-display text-base font-bold">
+            {isUnsetOnLanClient ? 'PrivateSafe Passcode Not Set' : 'PrivateSafe Locked'}
+          </h2>
+          <p className="mt-1 max-w-sm text-sm text-[#4A4458] dark:text-[#C8C0DD]">
+            {isUnsetOnLanClient
+              ? 'Set a PrivateSafe PIN on the host device to unlock and view private notes.'
+              : 'Authenticate to view or edit this private note.'}
+          </p>
+          {!isUnsetOnLanClient && (
+            <button
+              type="button"
+              onClick={() => setShowAuthGate(true)}
+              className="mt-4 rounded-xl bg-[#673AB7] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#5E35B1]"
+            >
+              Unlock PrivateSafe
+            </button>
+          )}
+        </div>
+
+        {showAuthGate && !isUnsetOnLanClient && (
+          <PrivateSafeAuthDialog
+            isSetPasscodeMode={!settings.privateSafePasscode}
+            onConfirm={(code) => {
+              if (!settings.privateSafePasscode) {
+                if (isLanClient) {
+                  emitToast('PrivateSafe passcode must be set on the host device');
+                  return false;
+                }
+                setPrivateSafePasscode(code);
+                setShowAuthGate(false);
+                return true;
+              }
+              const ok = unlockPrivateSafe(code);
+              if (ok) setShowAuthGate(false);
+              return ok;
+            }}
+            onDismiss={() => {
+              setShowAuthGate(false);
+              onBack();
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
   if (showSketchCanvas) {
     const editingBlock = editingSketchBlockId
       ? blocks.find((b) => b.id === editingSketchBlockId && b.kind === 'SKETCH')
@@ -1634,26 +2032,30 @@ export function NoteEditorScreen({
             <History className="h-4 w-4" />
           </button>
 
-          {existingNote && (
-            <>
-              <button
-                type="button"
-                onClick={() => onOpenInfo(existingNote)}
-                className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
-                title="Note Info"
-              >
-                <Info className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onExportNote(existingNote)}
-                className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
-                title="Export Note"
-              >
-                <Download className="h-4 w-4" />
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              const id = handleSave(false);
+              if (id > 0) onOpenInfo(buildLatestFullNote(id));
+              else emitToast('Save the note first to view note info');
+            }}
+            className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
+            title="Note Info"
+          >
+            <Info className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const id = handleSave(false);
+              if (id > 0) onExportNote(buildLatestFullNote(id));
+              else emitToast('Save the note first to export');
+            }}
+            className="rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
+            title="Export Note"
+          >
+            <Download className="h-4 w-4" />
+          </button>
 
           <button
             type="button"
@@ -2509,26 +2911,6 @@ export function NoteEditorScreen({
         onChange={(e) => handleFilesSelected(e, 'audio file(s)', 'audio/mpeg')}
         className="hidden"
       />
-
-      {showAuthGate && (
-        <PrivateSafeAuthDialog
-          isSetPasscodeMode={!settings.privateSafePasscode}
-          onConfirm={(code) => {
-            if (!settings.privateSafePasscode) {
-              setPrivateSafePasscode(code);
-              setShowAuthGate(false);
-              return true;
-            }
-            const ok = unlockPrivateSafe(code);
-            if (ok) setShowAuthGate(false);
-            return ok;
-          }}
-          onDismiss={() => {
-            setShowAuthGate(false);
-            onBack();
-          }}
-        />
-      )}
     </div>
   );
 }

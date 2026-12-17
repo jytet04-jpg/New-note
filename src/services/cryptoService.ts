@@ -1,9 +1,11 @@
 import { gcm } from '@noble/ciphers/aes.js';
 import { randomBytes } from '@noble/ciphers/utils.js';
-import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
+import { pbkdf2, pbkdf2Async } from '@noble/hashes/pbkdf2.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 export const VAULT_PBKDF2_ITERATIONS = 120_000;
+export const PIN_PBKDF2_ITERATIONS = 30_000;
+const PIN_HASH_PREFIX = 'pbkdf2_pin_v1$';
 
 export interface EncryptedEnvelope {
   v: 1;
@@ -191,3 +193,49 @@ export async function decryptEncryptedExport(
     throw new Error('Incorrect export password.');
   }
 }
+
+export function isHashedPasscode(value?: string | null): boolean {
+  return typeof value === 'string' && value.startsWith(PIN_HASH_PREFIX);
+}
+
+export function hashPasscode(pin: string): string {
+  const clean = pin.trim();
+  if (!clean) return '';
+  if (isHashedPasscode(clean)) return clean;
+  const saltBytes = randomBytes(16);
+  const derived = pbkdf2(sha256, clean, saltBytes, {
+    c: PIN_PBKDF2_ITERATIONS,
+    dkLen: 32,
+  });
+  return `${PIN_HASH_PREFIX}${PIN_PBKDF2_ITERATIONS}$${bytesToBase64(saltBytes)}$${bytesToBase64(derived)}`;
+}
+
+export function verifyPasscodeHash(pin: string, storedValue: string): boolean {
+  if (!storedValue) return true;
+  if (!pin) return false;
+  if (!isHashedPasscode(storedValue)) {
+    return pin === storedValue;
+  }
+  const parts = storedValue.split('$');
+  if (parts.length !== 4) return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 1000) return false;
+  try {
+    const saltBytes = base64ToBytes(parts[2]);
+    const expectedBytes = base64ToBytes(parts[3]);
+    if (saltBytes.length === 0 || expectedBytes.length === 0) return false;
+    const derived = pbkdf2(sha256, pin, saltBytes, {
+      c: iterations,
+      dkLen: expectedBytes.length,
+    });
+    if (derived.length !== expectedBytes.length) return false;
+    let diff = 0;
+    for (let i = 0; i < derived.length; i++) {
+      diff |= derived[i] ^ expectedBytes[i];
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+

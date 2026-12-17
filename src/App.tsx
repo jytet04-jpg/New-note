@@ -33,6 +33,9 @@ function AppShell() {
     currentSection,
     filterState,
     rawNotes,
+    archivedNotes,
+    privateNotes,
+    isPrivateSafeUnlocked,
     toastMessage,
     dismissToast,
     emitToast,
@@ -62,6 +65,21 @@ function AppShell() {
   const [selectedNoteForInfo, setSelectedNoteForInfo] = useState<Note | null>(null);
   const [selectedNoteForExport, setSelectedNoteForExport] = useState<Note | null>(null);
   const lastRootBackAttemptRef = useRef<number>(0);
+
+  const exportableNotes = React.useMemo(() => {
+    const base = [
+      ...rawNotes,
+      ...archivedNotes,
+      ...(isPrivateSafeUnlocked ? privateNotes : []),
+    ];
+    if (
+      selectedNoteForExport &&
+      !base.some((n) => n.id === selectedNoteForExport.id)
+    ) {
+      return [selectedNoteForExport, ...base];
+    }
+    return base;
+  }, [rawNotes, archivedNotes, privateNotes, isPrivateSafeUnlocked, selectedNoteForExport]);
 
   const openEditorForNote = (noteId: number) => {
     setActiveNoteIdForHistory(null);
@@ -358,7 +376,7 @@ function AppShell() {
       {selectedNoteForExport && (
         <ExportModal
           note={selectedNoteForExport}
-          allNotes={rawNotes}
+          allNotes={exportableNotes}
           onDismiss={() => setSelectedNoteForExport(null)}
         />
       )}

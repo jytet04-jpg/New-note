@@ -3,6 +3,7 @@ import { AlertTriangle, Lock, Menu, RotateCcw, Trash2 } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { NOTE_TYPE_LABELS } from '../constants/theme';
 import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
+import { getNotePreviewText } from '../utils/noteText';
 
 interface TrashScreenProps {
   onOpenDrawer: () => void;
@@ -13,6 +14,8 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
     trashNotes,
     settings,
     isPrivateSafeUnlocked,
+    isLanClient,
+    emitToast,
     unlockPrivateSafe,
     setPrivateSafePasscode,
     restoreNoteFromTrash,
@@ -25,17 +28,24 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
   const [notePendingPermanentDelete, setNotePendingPermanentDelete] = useState<number | null>(
     null
   );
-  const [pendingUnlockRestoreId, setPendingUnlockRestoreId] = useState<number | null>(null);
+  const [pendingUnlockAction, setPendingUnlockAction] = useState<
+    | { type: 'restore'; noteId: number }
+    | { type: 'delete'; noteId: number }
+    | { type: 'empty' }
+    | null
+  >(null);
   const [showAuthDialog, setShowAuthDialog] = useState(false);
 
   const retentionDays = settings.trashRetentionDays || 30;
   const hasPasscode = Boolean(settings.privateSafePasscode);
+  const hasLockedPrivateInTrash =
+    !isPrivateSafeUnlocked && trashNotes.some((n) => n.isPrivate);
 
   useEffect(() => {
     return registerBackHandler(() => {
       if (showAuthDialog) {
         setShowAuthDialog(false);
-        setPendingUnlockRestoreId(null);
+        setPendingUnlockAction(null);
         return true;
       }
       if (notePendingPermanentDelete !== null) {
@@ -85,7 +95,18 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
         {trashNotes.length > 0 && (
           <button
             type="button"
-            onClick={() => setConfirmEmptyOpen(true)}
+            onClick={() => {
+              if (hasLockedPrivateInTrash) {
+                if (!hasPasscode && isLanClient) {
+                  emitToast('PrivateSafe passcode must be set on the host device');
+                  return;
+                }
+                setPendingUnlockAction({ type: 'empty' });
+                setShowAuthDialog(true);
+                return;
+              }
+              setConfirmEmptyOpen(true);
+            }}
             className="flex items-center gap-1.5 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/70 transition-colors shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -150,14 +171,12 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
                     </h3>
                     {isPrivateLocked ? (
                       <p className="mt-1 text-sm italic text-[#4A4458] dark:text-[#C8C0DD]">
-                        Protected by PrivateSafe PIN. Unlock to preview or restore.
+                        Protected by PrivateSafe PIN. Unlock to preview, restore, or delete.
                       </p>
                     ) : (
-                      note.content && (
-                        <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD] line-clamp-2">
-                          {note.content}
-                        </p>
-                      )
+                      <p className="mt-1 text-sm text-[#4A4458] dark:text-[#C8C0DD] line-clamp-2">
+                        {getNotePreviewText(note)}
+                      </p>
                     )}
                   </div>
 
@@ -165,8 +184,12 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
                     <button
                       type="button"
                       onClick={() => {
-                        if (isPrivateLocked && hasPasscode) {
-                          setPendingUnlockRestoreId(note.id);
+                        if (isPrivateLocked) {
+                          if (!hasPasscode && isLanClient) {
+                            emitToast('PrivateSafe passcode must be set on the host device');
+                            return;
+                          }
+                          setPendingUnlockAction({ type: 'restore', noteId: note.id });
                           setShowAuthDialog(true);
                           return;
                         }
@@ -175,11 +198,22 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
                       className="flex items-center gap-1.5 rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] px-3 py-2 text-xs font-semibold text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835] transition-colors"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[#7C4DFF]" />
-                      <span>{isPrivateLocked && hasPasscode ? 'Unlock & Restore' : 'Restore'}</span>
+                      <span>{isPrivateLocked ? 'Unlock & Restore' : 'Restore'}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => setNotePendingPermanentDelete(note.id)}
+                      onClick={() => {
+                        if (isPrivateLocked) {
+                          if (!hasPasscode && isLanClient) {
+                            emitToast('PrivateSafe passcode must be set on the host device');
+                            return;
+                          }
+                          setPendingUnlockAction({ type: 'delete', noteId: note.id });
+                          setShowAuthDialog(true);
+                          return;
+                        }
+                        setNotePendingPermanentDelete(note.id);
+                      }}
                       className="flex items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-900/50 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -271,28 +305,37 @@ export function TrashScreen({ onOpenDrawer }: TrashScreenProps) {
         <PrivateSafeAuthDialog
           isSetPasscodeMode={!hasPasscode}
           onConfirm={(pin) => {
-            if (!hasPasscode) {
-              setPrivateSafePasscode(pin);
+            const action = pendingUnlockAction;
+            const proceed = () => {
               setShowAuthDialog(false);
-              if (pendingUnlockRestoreId !== null) {
-                restoreNoteFromTrash(pendingUnlockRestoreId);
-                setPendingUnlockRestoreId(null);
+              setPendingUnlockAction(null);
+              if (!action) return;
+              if (action.type === 'restore') {
+                restoreNoteFromTrash(action.noteId);
+              } else if (action.type === 'delete') {
+                setNotePendingPermanentDelete(action.noteId);
+              } else if (action.type === 'empty') {
+                setConfirmEmptyOpen(true);
               }
+            };
+            if (!hasPasscode) {
+              if (isLanClient) {
+                emitToast('PrivateSafe passcode must be set on the host device');
+                return false;
+              }
+              setPrivateSafePasscode(pin);
+              proceed();
               return true;
             }
             const ok = unlockPrivateSafe(pin);
             if (ok) {
-              setShowAuthDialog(false);
-              if (pendingUnlockRestoreId !== null) {
-                restoreNoteFromTrash(pendingUnlockRestoreId);
-                setPendingUnlockRestoreId(null);
-              }
+              proceed();
             }
             return ok;
           }}
           onDismiss={() => {
             setShowAuthDialog(false);
-            setPendingUnlockRestoreId(null);
+            setPendingUnlockAction(null);
           }}
         />
       )}

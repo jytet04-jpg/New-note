@@ -3,6 +3,7 @@ import { Archive, Menu } from 'lucide-react';
 import { useNotes } from '../context/NotesContext';
 import { Note } from '../types/models';
 import { NoteCard } from '../components/NoteCard';
+import { shareNoteContent } from '../utils/shareNote';
 
 interface ArchiveScreenProps {
   onNoteClick: (noteId: number) => void;
@@ -27,7 +28,7 @@ export function ArchiveScreen({
     duplicateNote,
     setNotePrivacy,
     moveNoteToTrash,
-    saveNote,
+    changeNoteColor,
     unarchiveNote,
     emitToast,
   } = useNotes();
@@ -70,9 +71,9 @@ export function ArchiveScreen({
                 onTogglePrivate={() => setNotePrivacy(note.id, !note.isPrivate)}
                 onDelete={() => moveNoteToTrash(note.id)}
                 onExport={() => onExportNote(note)}
-                onShare={() => emitToast(`Sharing note: ${note.title}`)}
+                onShare={() => void shareNoteContent(note, emitToast)}
                 onInfo={() => onOpenInfo(note)}
-                onChangeColor={(hex) => saveNote({ ...note, colorHex: hex })}
+                onChangeColor={(hex) => changeNoteColor(note.id, hex)}
                 onViewHistory={() => onViewHistory(note.id)}
                 onToggleArchive={() => unarchiveNote(note.id)}
               />

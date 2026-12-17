@@ -17,6 +17,7 @@ import { useNotes } from '../context/NotesContext';
 import { Note, NoteSortCriteria, NoteType } from '../types/models';
 import { NoteCard } from '../components/NoteCard';
 import { NoteStatisticsDialog } from '../components/NoteStatisticsDialog';
+import { shareNoteContent } from '../utils/shareNote';
 
 interface AllNotesScreenProps {
   onNoteClick: (noteId: number) => void;
@@ -52,7 +53,7 @@ export function AllNotesScreen({
     setNotePrivacy,
     moveNoteToTrash,
     moveNotesToTrash,
-    saveNote,
+    changeNoteColor,
     toggleArchiveNote,
     selectSection,
     registerBackHandler,
@@ -130,22 +131,8 @@ export function AllNotesScreen({
       ? allNotebooks.find((nb) => nb.id === filterState.selectedNotebookId) ?? null
       : null;
 
-  const handleShareNote = async (note: Note) => {
-    const shareText = `${note.title || 'Untitled Note'}\n\n${note.content}`;
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: note.title || 'InkPad Note', text: shareText });
-        return;
-      } catch {
-        // Fall through to clipboard
-      }
-    }
-    try {
-      await navigator.clipboard.writeText(shareText);
-      emitToast(`Copied "${note.title || 'Untitled Note'}" to clipboard`);
-    } catch {
-      emitToast(`Sharing note: ${note.title || 'Untitled Note'}`);
-    }
+  const handleShareNote = (note: Note) => {
+    void shareNoteContent(note, emitToast);
   };
 
   return (
@@ -410,7 +397,7 @@ export function AllNotesScreen({
                 onExport={() => onExportNote(note)}
                 onShare={() => handleShareNote(note)}
                 onInfo={() => onOpenInfo(note)}
-                onChangeColor={(hex) => saveNote({ ...note, colorHex: hex })}
+                onChangeColor={(hex) => changeNoteColor(note.id, hex)}
                 onViewHistory={() => onViewHistory(note.id)}
                 onToggleArchive={() => toggleArchiveNote(note.id)}
               />
@@ -437,7 +424,7 @@ export function AllNotesScreen({
                 onExport={() => onExportNote(note)}
                 onShare={() => handleShareNote(note)}
                 onInfo={() => onOpenInfo(note)}
-                onChangeColor={(hex) => saveNote({ ...note, colorHex: hex })}
+                onChangeColor={(hex) => changeNoteColor(note.id, hex)}
                 onViewHistory={() => onViewHistory(note.id)}
                 onToggleArchive={() => toggleArchiveNote(note.id)}
               />

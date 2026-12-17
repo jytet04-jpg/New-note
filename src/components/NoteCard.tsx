@@ -27,6 +27,7 @@ import {
   resolveNoteCardSurface,
 } from '../constants/theme';
 import { useNotes } from '../context/NotesContext';
+import { getNotePreviewText } from '../utils/noteText';
 
 interface NoteCardProps {
   note: Note;
@@ -164,7 +165,7 @@ export function NoteCard({
   const displayContent =
     note.isPrivate && !revealPrivateContent
       ? 'Content protected inside PrivateSafe'
-      : note.content || 'No content';
+      : getNotePreviewText(note);
 
   const accent = settings.accentColorHex || '#7C4DFF';
   const folderTextColor = linkedNotebook

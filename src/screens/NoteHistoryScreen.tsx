@@ -204,6 +204,11 @@ export function NoteHistoryScreen({
                                 content: item.content,
                                 checklistJson: item.checklistJson,
                                 attachmentsJson: item.attachmentsJson,
+                                sketchPath: item.sketchPath ?? null,
+                                smartCardMetaJson: item.smartCardMetaJson ?? null,
+                                tableDataJson: item.tableDataJson ?? null,
+                                codeBlocksJson: item.codeBlocksJson ?? null,
+                                blocksJson: item.blocksJson ?? null,
                                 tagsCsv: item.tagsCsv,
                               },
                               'Duplicate Version'

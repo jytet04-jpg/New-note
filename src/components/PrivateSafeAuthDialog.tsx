@@ -3,12 +3,18 @@ import { Shield, X } from 'lucide-react';
 
 interface PrivateSafeAuthDialogProps {
   isSetPasscodeMode?: boolean;
+  title?: string;
+  subtitle?: string;
+  confirmLabel?: string;
   onConfirm: (passcode: string) => boolean | void;
   onDismiss: () => void;
 }
 
 export function PrivateSafeAuthDialog({
   isSetPasscodeMode = false,
+  title,
+  subtitle,
+  confirmLabel,
   onConfirm,
   onDismiss,
 }: PrivateSafeAuthDialogProps) {
@@ -16,10 +22,20 @@ export function PrivateSafeAuthDialog({
   const [confirmPasscode, setConfirmPasscode] = useState('');
   const [errorText, setErrorText] = useState('');
 
+  React.useEffect(() => {
+    setPasscode('');
+    setConfirmPasscode('');
+    setErrorText('');
+  }, [isSetPasscodeMode, title]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!passcode.trim()) {
       setErrorText('Passcode cannot be empty');
+      return;
+    }
+    if (isSetPasscodeMode && !/^\d{4,6}$/.test(passcode)) {
+      setErrorText('Passcode must be 4 to 6 digits');
       return;
     }
     if (isSetPasscodeMode && passcode !== confirmPasscode) {
@@ -46,7 +62,7 @@ export function PrivateSafeAuthDialog({
           <div className="flex items-center gap-2.5">
             <Shield className="h-5 w-5 text-[#7C4DFF]" />
             <h3 className="font-display text-lg font-bold">
-              {isSetPasscodeMode ? 'Set PrivateSafe Passcode' : 'Unlock PrivateSafe'}
+              {title || (isSetPasscodeMode ? 'Set PrivateSafe Passcode' : 'Unlock PrivateSafe')}
             </h3>
           </div>
           <button
@@ -59,9 +75,10 @@ export function PrivateSafeAuthDialog({
         </div>
 
         <p className="text-sm text-[#4A4458] dark:text-[#C8C0DD] mb-4">
-          {isSetPasscodeMode
-            ? 'Create a local numeric PIN (4–6 digits) to protect your private notes.'
-            : 'Enter your local PIN passcode to access PrivateSafe.'}
+          {subtitle ||
+            (isSetPasscodeMode
+              ? 'Create a local numeric PIN (4–6 digits) to protect your private notes.'
+              : 'Enter your local PIN passcode to access PrivateSafe.')}
         </p>
 
         <div className="space-y-3">
@@ -121,7 +138,7 @@ export function PrivateSafeAuthDialog({
             type="submit"
             className="rounded-xl bg-[#673AB7] hover:bg-[#5E35B1] px-4 py-2 text-sm font-semibold text-white"
           >
-            {isSetPasscodeMode ? 'Save Passcode' : 'Unlock'}
+            {confirmLabel || (isSetPasscodeMode ? 'Save Passcode' : 'Unlock')}
           </button>
         </div>
       </form>

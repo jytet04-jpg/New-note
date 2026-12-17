@@ -59,61 +59,6 @@ interface MindMapScreenProps {
   onOpenDrawer: () => void;
 }
 
-const OFFSETS_STORAGE_KEY = 'ls_notes_mindmap_offsets_v1';
-const NAV_MODE_STORAGE_KEY = 'ls_notes_mindmap_nav_mode_v1';
-const HIDDEN_FOLDERS_STORAGE_KEY = 'ls_notes_mindmap_hidden_folders_v1';
-
-function loadSavedHiddenFolders(): Set<string> {
-  try {
-    const raw = localStorage.getItem(HIDDEN_FOLDERS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return new Set(parsed.filter((item): item is string => typeof item === 'string'));
-      }
-    }
-  } catch {
-    // Ignore parse errors
-  }
-  return new Set();
-}
-
-function saveHiddenFoldersToStorage(keys: Set<string>) {
-  try {
-    localStorage.setItem(HIDDEN_FOLDERS_STORAGE_KEY, JSON.stringify(Array.from(keys)));
-  } catch {
-    // Ignore quota errors
-  }
-}
-
-function loadSavedOffsets(): Record<string, { dx: number; dy: number }> {
-  try {
-    const raw = localStorage.getItem(OFFSETS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') return parsed;
-    }
-  } catch {
-    // Ignore parse errors
-  }
-  return {};
-}
-
-function saveOffsetsToStorage(offsets: Record<string, { dx: number; dy: number }>) {
-  try {
-    localStorage.setItem(OFFSETS_STORAGE_KEY, JSON.stringify(offsets));
-  } catch {
-    // Ignore quota errors
-  }
-}
-
-function loadSavedNavMode(): boolean {
-  try {
-    return localStorage.getItem(NAV_MODE_STORAGE_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
 
 function renderNoteTypeIcon(type?: NoteType, className = 'h-3.5 w-3.5') {
   switch (type) {
@@ -326,6 +271,8 @@ export function MindMapScreen({
     allTags,
     isDarkTheme,
     settings,
+    mindMapPrefs,
+    updateMindMapPrefs,
     saveNote,
     createNotebook,
     togglePinNote,
@@ -343,15 +290,15 @@ export function MindMapScreen({
   const [direction, setDirection] = useState<MindMapDirection>('TREE_RIGHT');
   const [showCrossLinks, setShowCrossLinks] = useState(true);
   const [blueprintDarkCanvas, setBlueprintDarkCanvas] = useState(true);
-  const [isNavigateMode, setIsNavigateMode] = useState<boolean>(() => loadSavedNavMode());
+  const [isNavigateMode, setIsNavigateMode] = useState<boolean>(() => Boolean(mindMapPrefs.navMode));
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
-  const [hiddenFolderKeys, setHiddenFolderKeys] = useState<Set<string>>(() =>
-    loadSavedHiddenFolders()
+  const [hiddenFolderKeys, setHiddenFolderKeys] = useState<Set<string>>(
+    () => new Set(mindMapPrefs.hiddenFolders)
   );
   const [folderFilterOpen, setFolderFilterOpen] = useState(false);
   const [nodeOffsets, setNodeOffsets] = useState<Record<string, { dx: number; dy: number }>>(
-    () => loadSavedOffsets()
+    () => ({ ...mindMapPrefs.offsets })
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
@@ -389,6 +336,11 @@ export function MindMapScreen({
 
   const nodeOffsetsRef = useRef(nodeOffsets);
   nodeOffsetsRef.current = nodeOffsets;
+  const hiddenFolderKeysRef = useRef(hiddenFolderKeys);
+  hiddenFolderKeysRef.current = hiddenFolderKeys;
+  const updateMindMapPrefsRef = useRef(updateMindMapPrefs);
+  updateMindMapPrefsRef.current = updateMindMapPrefs;
+  const dirtyOffsetsRef = useRef(false);
   const isInteractingRef = useRef(false);
   const removeTimerRef = useRef<number | null>(null);
 
@@ -400,25 +352,23 @@ export function MindMapScreen({
     };
   }, []);
 
-  // Persist navigation mode preference
   useEffect(() => {
-    try {
-      localStorage.setItem(NAV_MODE_STORAGE_KEY, isNavigateMode ? 'true' : 'false');
-    } catch {
-      // Ignore quota errors
-    }
-  }, [isNavigateMode]);
-
-  // Persist dragged node offsets only when not actively dragging for 60fps touch performance
-  useEffect(() => {
+    setIsNavigateMode(Boolean(mindMapPrefs.navMode));
+    const nextHidden = new Set(mindMapPrefs.hiddenFolders);
+    hiddenFolderKeysRef.current = nextHidden;
+    setHiddenFolderKeys(nextHidden);
     if (!isInteractingRef.current) {
-      saveOffsetsToStorage(nodeOffsets);
+      nodeOffsetsRef.current = mindMapPrefs.offsets;
+      setNodeOffsets(mindMapPrefs.offsets);
     }
-  }, [nodeOffsets]);
+  }, [mindMapPrefs]);
 
-  useEffect(() => {
-    saveHiddenFoldersToStorage(hiddenFolderKeys);
-  }, [hiddenFolderKeys]);
+  const clearNodeOffsets = useCallback(() => {
+    nodeOffsetsRef.current = {};
+    dirtyOffsetsRef.current = false;
+    setNodeOffsets({});
+    updateMindMapPrefsRef.current((prev) => ({ ...prev, offsets: {} }));
+  }, []);
 
   // Hardware / mobile back button handling for Mind Map modals, connect mode & inspector
   useEffect(() => {
@@ -495,15 +445,18 @@ export function MindMapScreen({
   );
 
   const toggleFolderVisibility = useCallback((folderKey: string) => {
-    setHiddenFolderKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderKey)) {
-        next.delete(folderKey);
-      } else {
-        next.add(folderKey);
-      }
-      return next;
-    });
+    const next = new Set(hiddenFolderKeysRef.current);
+    if (next.has(folderKey)) {
+      next.delete(folderKey);
+    } else {
+      next.add(folderKey);
+    }
+    hiddenFolderKeysRef.current = next;
+    setHiddenFolderKeys(next);
+    updateMindMapPrefsRef.current((prev) => ({
+      ...prev,
+      hiddenFolders: Array.from(next),
+    }));
     setSelectedNodeId(null);
   }, []);
 
@@ -738,6 +691,7 @@ export function MindMapScreen({
           ...pending.nodeOffsetsPatch,
         };
         nodeOffsetsRef.current = nextOffsets;
+        dirtyOffsetsRef.current = true;
         setNodeOffsets(nextOffsets);
       }
     });
@@ -876,9 +830,12 @@ export function MindMapScreen({
         };
         nodeOffsetsRef.current = nextOffsets;
         setNodeOffsets(nextOffsets);
-        saveOffsetsToStorage(nextOffsets);
-      } else {
-        saveOffsetsToStorage(nodeOffsetsRef.current);
+        dirtyOffsetsRef.current = false;
+        updateMindMapPrefsRef.current((prev) => ({ ...prev, offsets: nextOffsets }));
+      } else if (dirtyOffsetsRef.current) {
+        dirtyOffsetsRef.current = false;
+        const committed = nodeOffsetsRef.current;
+        updateMindMapPrefsRef.current((prev) => ({ ...prev, offsets: committed }));
       }
       isInteractingRef.current = false;
       setIsInteracting(false);
@@ -1158,6 +1115,7 @@ export function MindMapScreen({
     const next = !isNavigateModeRef.current;
     isNavigateModeRef.current = next;
     setIsNavigateMode(next);
+    updateMindMapPrefsRef.current((prev) => ({ ...prev, navMode: next }));
     if (next) {
       setIsConnectMode(false);
       setConnectSourceNoteId(null);
@@ -1186,17 +1144,19 @@ export function MindMapScreen({
       removeTimerRef.current = window.setTimeout(() => {
         removeTimerRef.current = null;
         moveNoteToTrash(noteId);
-        setNodeOffsets((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          toRemove.forEach((id) => {
-            if (id in next) {
-              delete next[id];
-              changed = true;
-            }
-          });
-          return changed ? next : prev;
+        let changed = false;
+        const nextOffsets = { ...nodeOffsetsRef.current };
+        toRemove.forEach((id) => {
+          if (id in nextOffsets) {
+            delete nextOffsets[id];
+            changed = true;
+          }
         });
+        if (changed) {
+          nodeOffsetsRef.current = nextOffsets;
+          setNodeOffsets(nextOffsets);
+          updateMindMapPrefsRef.current((prev) => ({ ...prev, offsets: nextOffsets }));
+        }
         setRemovingNodeIds(new Set());
       }, 175);
     },
@@ -1280,7 +1240,7 @@ export function MindMapScreen({
     setQuickBranchName('');
     if (groupBy !== 'NOTEBOOK') {
       setGroupBy('NOTEBOOK');
-      setNodeOffsets({});
+      clearNodeOffsets();
     }
     if (newNbId) {
       setSelectedNodeId(`group_nb_${newNbId}`);
@@ -1383,7 +1343,7 @@ export function MindMapScreen({
               type="button"
               onClick={() => {
                 setGroupBy('NOTEBOOK');
-                setNodeOffsets({});
+                clearNodeOffsets();
               }}
               className={`rounded-md px-2.5 py-1 font-medium whitespace-nowrap transition-colors ${
                 groupBy === 'NOTEBOOK'
@@ -1397,7 +1357,7 @@ export function MindMapScreen({
               type="button"
               onClick={() => {
                 setGroupBy('TAG');
-                setNodeOffsets({});
+                clearNodeOffsets();
               }}
               className={`rounded-md px-2.5 py-1 font-medium whitespace-nowrap transition-colors ${
                 groupBy === 'TAG'
@@ -1414,7 +1374,7 @@ export function MindMapScreen({
             type="button"
             onClick={() => {
               setDirection((d) => (d === 'TREE_RIGHT' ? 'RADIAL' : 'TREE_RIGHT'));
-              setNodeOffsets({});
+              clearNodeOffsets();
               didInitialFitRef.current = false;
             }}
             className="flex items-center gap-1.5 rounded-lg border border-[#E0D7F4] dark:border-[#362F4A] px-2.5 py-1.5 text-xs font-medium text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#F3EEF9] dark:hover:bg-[#1E1835] whitespace-nowrap"
@@ -1452,6 +1412,7 @@ export function MindMapScreen({
               if (next) {
                 isNavigateModeRef.current = false;
                 setIsNavigateMode(false);
+                updateMindMapPrefsRef.current((prev) => ({ ...prev, navMode: false }));
               } else {
                 setConnectSourceNoteId(null);
                 setCursorGraphPos(null);
@@ -2199,7 +2160,10 @@ export function MindMapScreen({
                       <button
                         type="button"
                         onClick={() => {
-                          setHiddenFolderKeys(new Set());
+                          const empty = new Set<string>();
+                          hiddenFolderKeysRef.current = empty;
+                          setHiddenFolderKeys(empty);
+                          updateMindMapPrefsRef.current((prev) => ({ ...prev, hiddenFolders: [] }));
                           setSelectedNodeId(null);
                         }}
                         className="rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-500 hover:bg-emerald-500/25"
@@ -2210,9 +2174,14 @@ export function MindMapScreen({
                       <button
                         type="button"
                         onClick={() => {
-                          setHiddenFolderKeys(
-                            new Set(folderFilterItems.map((item) => item.key))
-                          );
+                          const allKeys = folderFilterItems.map((item) => item.key);
+                          const nextHidden = new Set(allKeys);
+                          hiddenFolderKeysRef.current = nextHidden;
+                          setHiddenFolderKeys(nextHidden);
+                          updateMindMapPrefsRef.current((prev) => ({
+                            ...prev,
+                            hiddenFolders: allKeys,
+                          }));
                           setSelectedNodeId(null);
                         }}
                         className="rounded-lg px-2 py-1 text-[11px] font-semibold opacity-70 hover:bg-white/10 hover:opacity-100"
@@ -2381,7 +2350,7 @@ export function MindMapScreen({
               {hasCustomOffsets && (
                 <button
                   type="button"
-                  onClick={() => setNodeOffsets({})}
+                  onClick={clearNodeOffsets}
                   className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#60A5FA] hover:bg-white/10"
                   title="Reset dragged node positions"
                 >

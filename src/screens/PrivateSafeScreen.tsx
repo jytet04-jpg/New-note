@@ -4,6 +4,7 @@ import { useNotes } from '../context/NotesContext';
 import { Note } from '../types/models';
 import { NoteCard } from '../components/NoteCard';
 import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
+import { shareNoteContent } from '../utils/shareNote';
 
 interface PrivateSafeScreenProps {
   onNoteClick: (noteId: number) => void;
@@ -23,6 +24,7 @@ export function PrivateSafeScreen({
   const {
     privateNotes,
     isPrivateSafeUnlocked,
+    isLanClient,
     settings,
     unlockPrivateSafe,
     setPrivateSafePasscode,
@@ -32,7 +34,7 @@ export function PrivateSafeScreen({
     duplicateNote,
     setNotePrivacy,
     moveNoteToTrash,
-    saveNote,
+    changeNoteColor,
     toggleArchiveNote,
     registerBackHandler,
     emitToast,
@@ -53,22 +55,8 @@ export function PrivateSafeScreen({
   const hasPasscode = Boolean(settings.privateSafePasscode);
   const accent = settings.accentColorHex || '#7C4DFF';
 
-  const handleShareNote = async (note: Note) => {
-    const shareText = `${note.title || 'Untitled Note'}\n\n${note.content}`;
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: note.title || 'InkPad Note', text: shareText });
-        return;
-      } catch {
-        // Fallback to clipboard
-      }
-    }
-    try {
-      await navigator.clipboard.writeText(shareText);
-      emitToast(`Copied "${note.title || 'Untitled Note'}" to clipboard`);
-    } catch {
-      emitToast(`Sharing note: ${note.title || 'Untitled Note'}`);
-    }
+  const handleShareNote = (note: Note) => {
+    void shareNoteContent(note, emitToast);
   };
 
   return (
@@ -106,12 +94,24 @@ export function PrivateSafeScreen({
         ) : (
           <button
             type="button"
-            onClick={() => setShowAuthDialog(true)}
+            onClick={() => {
+              if (!hasPasscode && isLanClient) {
+                emitToast('PrivateSafe passcode must be set on the host device');
+                return;
+              }
+              setShowAuthDialog(true);
+            }}
             style={{ backgroundColor: accent }}
             className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95 transition-opacity shrink-0"
           >
             <LockOpen className="h-3.5 w-3.5" />
-            <span>{hasPasscode ? 'Unlock Vault' : 'Set Passcode'}</span>
+            <span>
+              {hasPasscode
+                ? 'Unlock Vault'
+                : isLanClient
+                ? 'Set PIN on Host'
+                : 'Set Passcode'}
+            </span>
           </button>
         )}
       </header>
@@ -126,16 +126,31 @@ export function PrivateSafeScreen({
             <p className="mt-1.5 max-w-sm text-sm text-[#4A4458] dark:text-[#C8C0DD]">
               {hasPasscode
                 ? `Enter your local PIN passcode to view ${privateNotes.length} protected note${privateNotes.length === 1 ? '' : 's'}.`
+                : isLanClient
+                ? 'Ask the host device to configure a PrivateSafe PIN passcode before opening private notes.'
                 : 'Set a local numeric PIN passcode to protect and view your private notes.'}
             </p>
             <button
               type="button"
-              onClick={() => setShowAuthDialog(true)}
+              disabled={!hasPasscode && isLanClient}
+              onClick={() => {
+                if (!hasPasscode && isLanClient) {
+                  emitToast('PrivateSafe passcode must be set on the host device');
+                  return;
+                }
+                setShowAuthDialog(true);
+              }}
               style={{ backgroundColor: accent }}
-              className="mt-5 flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:opacity-95"
+              className="mt-5 flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-50"
             >
               <LockOpen className="h-4 w-4" />
-              <span>{hasPasscode ? 'Unlock with PIN' : 'Set Passcode & Unlock'}</span>
+              <span>
+                {hasPasscode
+                  ? 'Unlock with PIN'
+                  : isLanClient
+                  ? 'PIN Must Be Set on Host'
+                  : 'Set Passcode & Unlock'}
+              </span>
             </button>
           </div>
         ) : privateNotes.length === 0 ? (
@@ -164,7 +179,7 @@ export function PrivateSafeScreen({
                 onExport={() => onExportNote(note)}
                 onShare={() => handleShareNote(note)}
                 onInfo={() => onOpenInfo(note)}
-                onChangeColor={(hex) => saveNote({ ...note, colorHex: hex })}
+                onChangeColor={(hex) => changeNoteColor(note.id, hex)}
                 onViewHistory={() => onViewHistory(note.id)}
                 onToggleArchive={() => toggleArchiveNote(note.id)}
               />
@@ -178,6 +193,10 @@ export function PrivateSafeScreen({
           isSetPasscodeMode={!hasPasscode}
           onConfirm={(pin) => {
             if (!hasPasscode) {
+              if (isLanClient) {
+                emitToast('PrivateSafe passcode must be set on the host device');
+                return false;
+              }
               setPrivateSafePasscode(pin);
               setShowAuthDialog(false);
               return true;

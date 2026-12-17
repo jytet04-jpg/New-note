@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Code,
   Download,
@@ -16,6 +16,7 @@ import {
 import { ExportFormat, Note } from '../types/models';
 import { canWebShareFiles, executeExport } from '../services/exportService';
 import { useNotes } from '../context/NotesContext';
+import { getNoteWordAndCharCount } from '../utils/noteText';
 
 interface ExportModalProps {
   note: Note | null;
@@ -61,24 +62,41 @@ export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
   }, [exportScope, note, selectedIds, allNotes]);
 
   const stats = useMemo(() => {
-    const words = activeNotes.reduce((sum, n) => {
-      const trimmed = (n.content || '').trim();
-      return sum + (trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0);
-    }, 0);
-    const chars = activeNotes.reduce((sum, n) => sum + (n.content || '').length, 0);
-    return { count: activeNotes.length, words, chars };
+    return activeNotes.reduce(
+      (acc, n) => {
+        const c = getNoteWordAndCharCount(n);
+        acc.words += c.words;
+        acc.chars += c.chars;
+        return acc;
+      },
+      { count: activeNotes.length, words: 0, chars: 0 }
+    );
   }, [activeNotes]);
 
   const suggestedName = useMemo(() => {
     const base =
       exportScope === 'SINGLE' && note
         ? (note.title || 'Untitled_Note').replace(/[^a-zA-Z0-9]/g, '_')
-        : 'LS_Notes_Collection';
+        : 'InkPad_Collection';
     const datePart = new Date().toISOString().slice(0, 10);
     return `${base}_${datePart}`;
   }, [exportScope, note]);
 
+  const isCustomFilenameRef = useRef(false);
+  const isCustomFilenameRef = useRef(false);
   const [filename, setFilename] = useState(suggestedName);
+
+  useEffect(() => {
+    if (!isCustomFilenameRef.current) {
+      setFilename(suggestedName);
+    }
+  }, [suggestedName]);
+
+  useEffect(() => {
+    if (!isCustomFilenameRef.current) {
+      setFilename(suggestedName);
+    }
+  }, [suggestedName]);
 
   const toggleNoteId = (id: number) => {
     setSelectedIds((prev) =>
@@ -269,7 +287,11 @@ export function ExportModal({ note, allNotes, onDismiss }: ExportModalProps) {
             <input
               type="text"
               value={filename}
-              onChange={(e) => setFilename(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                isCustomFilenameRef.current = nextVal.trim().length > 0;
+                setFilename(nextVal);
+              }}
               className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-3 py-2 text-sm focus:border-[#7C4DFF] focus:outline-none"
             />
           </div>
